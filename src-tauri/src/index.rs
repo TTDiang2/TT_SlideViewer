@@ -54,10 +54,26 @@ impl Level {
     }
 }
 
+/// How the scan was acquired: the camera splits one photo into
+/// `divisions` x `divisions` tiles, so the tiles inside a photo never overlap -
+/// only tiles that come from *different* photos can, i.e. every
+/// `divisions`-th tile boundary.
+#[derive(Clone, Debug, Default)]
+pub struct StitchInfo {
+    /// `CameraImageDivisionsPerSide`; 0 or 1 means "unknown / no structure"
+    pub divisions: u32,
+    /// nominal overlap between adjacent photos, layer-0 pixels
+    pub overlap_x: f64,
+    pub overlap_y: f64,
+    pub camera_w: u32,
+    pub camera_h: u32,
+}
+
 pub struct SlideIndex {
     /// index 0 == layer 0 (highest resolution). Missing levels are empty.
     pub levels: Vec<Level>,
     pub mpp0: f64,
+    pub stitch: StitchInfo,
     /// layer-0 canvas size derived from the level-0 tile extent
     pub w0: u64,
     pub h0: u64,
@@ -130,6 +146,50 @@ impl Probe {
         }
         None
     }
+}
+
+/// Read the acquisition geometry keys from Slidedat.ini.  They live in
+/// different sections (GENERAL / NONHIERLAYER_x_LEVEL_y) but the names are
+/// unique, so the whole file is scanned once.
+pub fn stitch_from_ini(dir: &Path) -> StitchInfo {
+    let mut out = StitchInfo::default();
+    let Ok(ini) = fs::read_to_string(dir.join("Slidedat.ini")) else {
+        return out;
+    };
+    for line in ini.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let k = k.trim().to_ascii_uppercase();
+        let v = v.trim();
+        let num = || v.parse::<f64>().ok();
+        match k.as_str() {
+            "CAMERAIMAGEDIVISIONSPERSIDE" => {
+                if let Some(n) = num() {
+                    out.divisions = n.round().max(1.0) as u32;
+                }
+            }
+            // the scanner's own "actual" overlap (OVERLAP_X is the intended one)
+            "COMPRESSED_STITCHING_ORIG_CAMERA_TILE_OVERLAP_X" => out.overlap_x = num().unwrap_or(0.0),
+            "COMPRESSED_STITCHING_ORIG_CAMERA_TILE_OVERLAP_Y" => out.overlap_y = num().unwrap_or(0.0),
+            "COMPRESSSED_STITCHING_ORIG_CAMERA_TILE_WIDTH" => {
+                out.camera_w = num().unwrap_or(0.0) as u32
+            }
+            "COMPRESSSED_STITCHING_ORIG_CAMERA_TILE_HEIGHT" => {
+                out.camera_h = num().unwrap_or(0.0) as u32
+            }
+            _ => {}
+        }
+    }
+    // a photo must be a whole number of tiles; fall back to the tile size when
+    // the camera dimensions are absent
+    if out.divisions > 1 {
+        if out.camera_w == 0 {
+            out.camera_w = out.divisions * TILE_W;
+        }
+        if out.camera_h == 0 {
+            out.camera_h = out.divisions * TILE_H;
+        }
+    }
+    out
 }
 
 pub fn mpp_from_ini(dir: &Path) -> f64 {
@@ -364,6 +424,7 @@ pub fn parse(dir: &Path) -> Result<SlideIndex, String> {
         h0: base.h * sc,
         bbox0: [x0 * sc, y0 * sc, (x1 - x0) * sc, (y1 - y0) * sc],
         mpp0: mpp_from_ini(dir),
+        stitch: stitch_from_ini(dir),
         levels,
     })
 }

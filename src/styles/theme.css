@@ -257,6 +257,12 @@
     position: absolute;
     inset: 0;
     display: block;
+    /* Canvas is a replaced element: `inset:0` alone leaves it at its intrinsic
+       (device-pixel) size, so on a 125%/150% display the bitmap rendered 1.25x
+       larger than the surface and every pointer-derived coordinate drifted to
+       the lower right. Pin the CSS box to the container. */
+    width: 100%;
+    height: 100%;
   }
 
   .toolbar-float {

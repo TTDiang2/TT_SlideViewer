@@ -351,6 +351,9 @@ pub struct Settings {
     /// "light" | "dark" | "system" (empty = system)
     #[serde(default)]
     pub theme: String,
+    /// "standard" | "high" | "ultra" - how early the finest level is used
+    #[serde(default)]
+    pub quality: String,
 }
 
 fn default_cache() -> u32 {
@@ -374,4 +377,104 @@ pub fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
     let p = data_dir(&app)?.join("settings.json");
     let s = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     fs::write(p, s).map_err(|e| e.to_string())
+}
+
+/* ------------------------------------------------------------- seams */
+
+/// Stored seam-correction configuration.
+///
+/// `mode` is the global switch: "off" renders the nominal grid (default),
+/// "auto" applies the per-slide tables below.  The tables are sparse - only
+/// the rows/columns the scanner actually duplicated appear in them - so the
+/// UI can list them and the user can edit or drop individual entries.
+#[derive(Serialize, Deserialize, Default, Clone)]
+pub struct SeamConfig {
+    #[serde(default)]
+    pub mode: String,
+    /// slide id -> one table keyed in layer-0 tiles
+    #[serde(default)]
+    pub tables: HashMap<String, crate::seam::SeamTable>,
+    /// "off" | "auto" - per-tile exposure alignment
+    #[serde(default)]
+    pub shade_mode: String,
+    #[serde(default)]
+    pub shade: HashMap<String, crate::shade::ShadeTable>,
+    /// Config layout version.  < 2 means it predates automatic, structure-
+    /// driven seam correction, so its "off" was the old default, not a choice.
+    #[serde(default)]
+    pub cfg_v: u32,
+}
+
+fn seam_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(data_dir(app)?.join("seams.json"))
+}
+
+fn read_seam_config(app: &AppHandle) -> SeamConfig {
+    seam_path(app)
+        .ok()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn seam_config(app: AppHandle) -> Result<SeamConfig, String> {
+    Ok(read_seam_config(&app))
+}
+
+#[tauri::command]
+pub fn seam_save_config(app: AppHandle, config: SeamConfig) -> Result<(), String> {
+    let p = seam_path(&app)?;
+    let s = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
+    fs::write(p, s).map_err(|e| e.to_string())
+}
+
+/// Measure one level of one slide. Blocks for a few seconds.
+#[tauri::command]
+pub async fn seam_detect(
+    state: State<'_, AppState>,
+    id: String,
+    level: usize,
+) -> Result<crate::seam::SeamTable, String> {
+    let slide = state.get(&id)?;
+    Ok(crate::seam::detect(&slide, level))
+}
+
+/// Best guess at the overlap the scanner used, without a full scan: sample a
+/// handful of seams. Used to pre-fill the manual numbers.
+#[tauri::command]
+pub async fn seam_probe(
+    state: State<'_, AppState>,
+    id: String,
+    level: usize,
+) -> Result<crate::seam::SeamTable, String> {
+    let slide = state.get(&id)?;
+    Ok(crate::seam::detect(&slide, level))
+}
+
+/// Measure one seam the user pointed at. `axis` is "row" or "col", `index` is
+/// the tile row/column at `level` whose trailing edge is the seam.
+/// Solve the per-tile exposure bias for one slide at `level`.
+#[tauri::command]
+pub async fn shade_calibrate(
+    state: State<'_, AppState>,
+    id: String,
+    level: usize,
+    seams: Option<crate::seam::SeamTable>,
+) -> Result<crate::shade::ShadeTable, String> {
+    let slide = state.get(&id)?;
+    Ok(crate::shade::calibrate(&slide, level, seams.as_ref()))
+}
+
+#[tauri::command]
+pub async fn seam_measure(
+    state: State<'_, AppState>,
+    id: String,
+    level: usize,
+    axis: String,
+    index: u32,
+    fallback: u32,
+) -> Result<crate::seam::SeamProbe, String> {
+    let slide = state.get(&id)?;
+    Ok(crate::seam::measure(&slide, level, &axis, index, fallback))
 }

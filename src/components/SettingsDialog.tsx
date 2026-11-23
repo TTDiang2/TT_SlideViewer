@@ -16,6 +16,8 @@ interface Props {
   setShowStatus: (v: boolean) => void;
   defaultZoom: string;
   setDefaultZoom: (v: string) => void;
+  quality: string;
+  setQuality: (v: string) => void;
   theme: ThemeChoice;
   setTheme: (v: ThemeChoice) => void;
   annotated: number;
@@ -25,6 +27,12 @@ const CACHE_OPTIONS = [128, 256, 400, 640, 1024, 2048].map((v) => ({
   value: String(v),
   label: `${v} MB`,
 }));
+
+const QUALITY_OPTIONS = [
+  { value: "standard", label: "标准" },
+  { value: "high", label: "高清" },
+  { value: "ultra", label: "极清" },
+];
 
 const ZOOM_OPTIONS = [
   { value: "fit", label: "适应窗口" },
@@ -98,6 +106,8 @@ export function SettingsDialog({
   setShowStatus,
   defaultZoom,
   setDefaultZoom,
+  quality,
+  setQuality,
   theme,
   setTheme,
   annotated,
@@ -143,6 +153,21 @@ export function SettingsDialog({
         </div>
       </Row>
 
+      <Row
+        title="画质"
+        desc={
+          quality === "ultra"
+            ? "始终读 L0：最清晰，内存与解码开销最大"
+            : quality === "high"
+              ? "比标准再细一层，约 4 倍数据量"
+              : "按屏幕分辨率选层，从不上采样"
+        }
+      >
+        <div className="w-[190px]">
+          <SpringSelect options={QUALITY_OPTIONS} value={quality} onChange={setQuality} label="" />
+        </div>
+      </Row>
+
       <Row title="默认缩放" desc="打开切片时的初始视图">
         <div className="w-[190px]">
           <SpringSelect
@@ -167,7 +192,7 @@ export function SettingsDialog({
 
       <Row title="关于" desc="MIRAX 切片查看器">
         <div className="text-[11px] leading-relaxed text-tertiary">
-          TT SlideViewer 1.0.0 · Tauri 2 + Canvas 2D
+          {`TT SlideViewer v${__APP_VERSION__}`} · Tauri 2 + Canvas 2D
           <br />
           支持 9 级金字塔、µm 级测量与批注，数据目录只读。
         </div>

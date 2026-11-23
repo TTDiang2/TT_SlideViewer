@@ -1,3 +1,4 @@
+import { Loader2, Scissors } from "lucide-react";
 import type { SlideInfo } from "@/lib/ipc";
 import type { ViewerStatus } from "@/components/ViewerCanvas";
 import { formatUm } from "@/lib/coords";
@@ -9,6 +10,10 @@ interface Props {
   cacheBytes: number;
   visible: boolean;
   hoverUm?: number;
+  seamOn: boolean;
+  seamHits: number;
+  seamAnalyzing: boolean;
+  onSeam: () => void;
 }
 
 function Item({ k, v, mono = true }: { k: string; v: string; mono?: boolean }) {
@@ -22,7 +27,18 @@ function Item({ k, v, mono = true }: { k: string; v: string; mono?: boolean }) {
   );
 }
 
-export function StatusBar({ info, status, cacheRate, cacheBytes, visible, hoverUm }: Props) {
+export function StatusBar({
+  info,
+  status,
+  cacheRate,
+  cacheBytes,
+  visible,
+  hoverUm,
+  seamOn,
+  seamHits,
+  seamAnalyzing,
+  onSeam,
+}: Props) {
   if (!visible) return null;
   const zoom = status.scale * 100;
   const mpp = info ? info.mpp * Math.pow(2, status.level) : 0;
@@ -37,6 +53,36 @@ export function StatusBar({ info, status, cacheRate, cacheBytes, visible, hoverU
       />
       {hoverUm !== undefined && <Item k="标尺" v={formatUm(hoverUm)} />}
       <div className="ml-auto flex items-center gap-4">
+        {info && (
+          <button
+            type="button"
+            onClick={onSeam}
+            title="扫描仪把相邻照片拍重了一小段时，这里显示已自动校正的接缝；点开可以查看、关闭或手动补标"
+            className="flex h-[18px] items-center gap-1 rounded-[5px] border border-[var(--border-subtle)] px-1.5 text-[10.5px] transition-colors hover:bg-[var(--bg-hover,rgba(127,127,127,.12))]"
+            style={
+              seamOn && seamHits > 0
+                ? { borderColor: "var(--accent)", color: "var(--accent)" }
+                : { color: "var(--text-secondary)" }
+            }
+          >
+            {seamAnalyzing ? (
+              <Loader2 size={10} className="animate-spin" />
+            ) : (
+              <Scissors size={11} strokeWidth={1.8} />
+            )}
+            <span>
+              {seamAnalyzing
+                ? "接缝分析中"
+                : seamOn && seamHits > 0
+                  ? `已校正 ${seamHits} 处`
+                  : "接缝校正"}
+            </span>
+            {!seamAnalyzing && !seamOn && <span className="text-[var(--text-tertiary)]">关</span>}
+            {!seamAnalyzing && seamOn && seamHits === 0 && (
+              <span className="text-[var(--text-tertiary)]">无</span>
+            )}
+          </button>
+        )}
         <Item k="缓存命中" v={`${(cacheRate * 100).toFixed(0)}%`} />
         <Item k="缓存" v={`${(cacheBytes / 1024 / 1024).toFixed(0)} MB`} />
         <div className="flex items-center gap-1.5">

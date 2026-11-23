@@ -116,7 +116,7 @@ impl Slide {
     /// so: fill with white (the slide background), composite a mid level for
     /// a legible tissue silhouette, and downscale before shipping — a full
     /// level-7 RGBA frame is ~6 MB per call while a 512px thumb is ~1 MB.
-    pub fn thumbnail(&self, _kind: &str) -> Option<(u32, u32, Vec<u8>)> {
+    pub fn thumbnail(&self, kind: &str) -> Option<(u32, u32, Vec<u8>)> {
         // Compositing a level is CPU- and memory-heavy (a level-5 canvas is
         // ~60 MB transient). The sidebar fires one request per slide at
         // startup, so serialize composites to keep the peak flat instead of
@@ -170,11 +170,19 @@ impl Slide {
         let mut out = canvas;
         let sc = 1u64 << pick;
         let [bx, by, bw, bh] = self.index.bbox0;
+        // "minimap" shows the WHOLE slide so the viewport rectangle always has
+        // a place to live; list/preview thumbs crop to the tissue so the slide
+        // fills the tile instead of drowning in white background.
+        let (rx, ry, rw, rh) = if kind == "minimap" {
+            (0u64, 0u64, self.index.w0, self.index.h0)
+        } else {
+            (bx, by, bw, bh)
+        };
         let (cx0, cy0, cx1, cy1) = (
-            (bx / sc).min(w as u64),
-            (by / sc).min(h as u64),
-            ((bx + bw) / sc).min(w as u64).max(bx / sc + 1),
-            ((by + bh) / sc).min(h as u64).max(by / sc + 1),
+            (rx / sc).min(w as u64),
+            (ry / sc).min(h as u64),
+            ((rx + rw) / sc).min(w as u64).max(rx / sc + 1),
+            ((ry + rh) / sc).min(h as u64).max(ry / sc + 1),
         );
         if cx1 > cx0 && cy1 > cy0 && (cx1 < w as u64 || cy1 < h as u64) {
             let crop = image::imageops::crop_imm(

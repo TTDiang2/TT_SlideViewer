@@ -5,17 +5,24 @@ export interface Pt {
   y: number;
 }
 
+/** A numbered tick dropped on a measurement, positioned by its fraction. */
+export interface MeasureMark {
+  t: number;
+}
+
 export interface Annotation {
   id: string;
-  type: "rect" | "arrow" | "freehand" | "text";
+  type: "measure" | "rect" | "arrow" | "freehand" | "text";
+  /** layer-0 pixels; measure/rect/arrow use [start, end] */
   points: Pt[];
   text?: string;
   color: string;
   slide: string;
   level: number;
-}
-
-export interface MeasureState {
-  points: Pt[];
-  done: boolean;
+  /** text only: font size in screen px */
+  size?: number;
+  /** measure only: label offset from its default anchor, in screen px */
+  labelOff?: [number, number];
+  /** measure only: numbered ticks along the segment (t = 0..1) */
+  marks?: MeasureMark[];
 }

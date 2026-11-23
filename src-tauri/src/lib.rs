@@ -1,5 +1,7 @@
 ﻿mod commands;
 pub mod index;
+pub mod seam;
+pub mod shade;
 pub mod slide;
 
 use std::sync::Mutex;
@@ -40,6 +42,12 @@ pub fn run() {
             commands::save_annotations,
             commands::load_settings,
             commands::save_settings,
+            commands::seam_config,
+            commands::seam_save_config,
+            commands::seam_detect,
+            commands::seam_probe,
+            commands::seam_measure,
+            commands::shade_calibrate,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

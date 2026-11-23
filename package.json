@@ -1,12 +1,14 @@
 {
   "name": "tt-slideviewer",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.2.12",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
+    "version:bump": "node scripts/bump-version.mjs",
+    "release": "node scripts/bump-version.mjs && tauri build",
     "tauri": "tauri"
   },
   "dependencies": {

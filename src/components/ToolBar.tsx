@@ -10,6 +10,7 @@ import {
   Plus,
   Ruler,
   Scan,
+  Scissors,
   Square,
   Type,
 } from "lucide-react";
@@ -30,6 +31,8 @@ interface Props {
   dual: boolean;
   onDual: () => void;
   busy: boolean;
+  /** background seam measurement of the current slide is running */
+  seamAnalyzing: boolean;
 }
 
 /** easyui PressButton squeezed into a compact toolbar toggle. */
@@ -70,7 +73,8 @@ function TB({
 const Sep = () => <div className="mx-1 h-5 w-px bg-border" />;
 
 export function ToolBar(props: Props) {
-  const { tool, onTool, onZoom, onFit, onActual, onShot, dual, onDual, busy, measuring } = props;
+  const { tool, onTool, onZoom, onFit, onActual, onShot, dual, onDual, busy, measuring, seamAnalyzing } =
+    props;
 
   return (
     <div className="toolbar-float pointer-events-auto absolute bottom-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-0.5 px-1.5 py-1">
@@ -91,8 +95,9 @@ export function ToolBar(props: Props) {
         <Hand size={16} strokeWidth={1.5} />
       </TB>
       <TB
-        label="测量距离 (M)"
+        label={seamAnalyzing ? "测量距离（接缝分析中，请稍候）" : "测量距离 (M)"}
         active={tool === "measure" || measuring}
+        disabled={seamAnalyzing}
         onClick={() => onTool(tool === "measure" ? "pan" : "measure")}
       >
         <Ruler size={16} strokeWidth={1.5} />

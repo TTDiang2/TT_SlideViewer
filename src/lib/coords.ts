@@ -1,5 +1,7 @@
 /** Geometry helpers for the level pyramid. */
 
+import type { SeamMap } from "./seam";
+
 export const TILE_W = 303;
 export const TILE_H = 253;
 
@@ -9,6 +11,12 @@ export interface Viewport {
   /** screen position of the layer-0 origin */
   tx: number;
   ty: number;
+  /**
+   * Scanner-overlap correction for the level being drawn.  Absent (or
+   * inactive) means the nominal tile grid, which is what every scan without
+   * duplicated tile edges needs.
+   */
+  seam?: SeamMap | null;
 }
 
 export interface Rect {
@@ -22,17 +30,27 @@ export const clamp = (v: number, lo: number, hi: number) =>
   v < lo ? lo : v > hi ? hi : v;
 
 /** Pick the pyramid level whose downsample is closest to the requested one. */
-export function pickLevel(levels: number[], scale: number): number {
-  const want = clamp(Math.round(-Math.log2(Math.max(scale, 1e-9))), 0, 8);
-  let best = levels[0] ?? 0;
-  let bestD = Infinity;
-  for (const l of levels) {
-    const d = Math.abs(l - want);
-    if (d < bestD) {
-      bestD = d;
-      best = l;
-    }
-  }
+/**
+ * Finest level that still has at least one sample per screen pixel.
+ *
+ * `scale` is screen px per layer-0 px, so level `k` is drawn at
+ * `scale * 2^k`.  Requiring <= 1 (i.e. never stretching a level) gives
+ * `k = floor(-log2(scale))`.  The old rule rounded to the *nearest* level,
+ * which allowed 1.41x upscaling: at 62% that picked L1 and stretched it 1.24x,
+ * visibly softer than the L0 data the scanner actually stored.
+ */
+export function pickLevel(levels: number[], scale: number, bias = 0): number {
+  // `bias` > 0 asks for a finer level than strictly needed: more samples per
+  // screen pixel (sharper, 4x the data).  8 means "as fine as it gets".
+  const std = Math.floor(-Math.log2(Math.max(scale, 1e-9)) + 1e-6);
+  // Hard stop at 4x supersampling: below that a level pixel covers less than a
+  // quarter of a screen pixel and the tile count explodes (the whole slide at
+  // fit would be ~200k tiles).
+  const floorK = Math.ceil(Math.log2((bias >= 8 ? 0.125 : 0.25) / Math.max(scale, 1e-12)));
+  const want = clamp(Math.max(Math.min(std, 8) - bias, floorK, 0), 0, 8);
+  const avail = levels.length ? levels : [0];
+  let best = avail[0];
+  for (const l of avail) if (l <= want) best = l;
   return best;
 }
 
@@ -42,10 +60,21 @@ export function fitScale(vw: number, vh: number, r: Rect, pad = 24) {
 }
 
 export function screenToLayer0(vp: Viewport, sx: number, sy: number) {
+  const seam = vp.seam;
+  if (seam && seam.active) {
+    const k = vp.scale * seam.step; // screen px per corrected level px
+    return seam.fromCorrected((sx - vp.tx) / k, (sy - vp.ty) / k);
+  }
   return { x: (sx - vp.tx) / vp.scale, y: (sy - vp.ty) / vp.scale };
 }
 
 export function layer0ToScreen(vp: Viewport, x: number, y: number) {
+  const seam = vp.seam;
+  if (seam && seam.active) {
+    const k = vp.scale * seam.step;
+    const c = seam.toCorrected(x, y);
+    return { x: c.x * k + vp.tx, y: c.y * k + vp.ty };
+  }
   return { x: x * vp.scale + vp.tx, y: y * vp.scale + vp.ty };
 }
 

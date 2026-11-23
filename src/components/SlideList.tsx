@@ -1,5 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { FolderOpen, SlidersHorizontal } from "lucide-react";
+import {
+  ChevronsLeft,
+  ChevronsRight,
+  FolderOpen,
+  Loader2,
+  RefreshCw,
+  SlidersHorizontal,
+} from "lucide-react";
 import { slideThumb, type SlideMeta } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { SpringSelect } from "@/components/ui/SpringSelect";
@@ -18,6 +25,7 @@ interface Props {
   onSelect: (id: string) => void;
   onPickRoot: () => void;
   onOpenSettings: () => void;
+  onReload: () => void;
 }
 
 function Thumb({ id }: { id: string }) {
@@ -60,10 +68,12 @@ export function SlideList({
   onSelect,
   onPickRoot,
   onOpenSettings,
+  onReload,
 }: Props) {
   const [q, setQ] = useState("");
   const [site, setSite] = useState("all");
   const [tooth, setTooth] = useState("all");
+  const [collapsed, setCollapsed] = useState(false);
 
   const sites = useMemo(() => {
     const s = new Set<string>();
@@ -84,18 +94,64 @@ export function SlideList({
   });
 
   return (
-    <aside className="flex w-[268px] shrink-0 flex-col border-r border-border bg-surface-raised">
-      <div className="flex items-center gap-2 px-3 pb-2 pt-3">
-        <div className="flex h-6 w-6 items-center justify-center rounded border border-border text-tertiary">
-          <SlidersHorizontal size={13} strokeWidth={1.5} />
-        </div>
-        <div className="text-[11px] font-medium uppercase tracking-[0.12em] text-tertiary">
-          切片库
-        </div>
-        <span className="ml-auto text-[11px] tabnum text-tertiary">
-          {shown.length}/{slides.length}
-        </span>
+    <aside
+      className={cn(
+        "relative flex shrink-0 flex-col overflow-hidden border-r border-border bg-surface-raised",
+        // One structure with an animated width: swapping the whole layout
+        // made the collapse feel like a hard cut.
+        "transition-[width] duration-[220ms] ease-out",
+        collapsed ? "w-10" : "w-[268px]",
+      )}
+    >
+      {/* collapsed rail: stays mounted and fades in over the clipped panel */}
+      <div
+        className={cn(
+          "absolute inset-y-0 left-0 z-10 flex w-10 flex-col items-center gap-2 py-3",
+          "transition-opacity duration-150 ease-out",
+          collapsed ? "opacity-100" : "pointer-events-none opacity-0",
+        )}
+      >
+        <DirectionalTooltip content="展开切片库" side="right" delayDuration={260}>
+          <button
+            type="button"
+            aria-label="展开切片库"
+            onClick={() => setCollapsed(false)}
+            className="flex h-7 w-7 items-center justify-center rounded-md border border-border text-tertiary transition-colors hover:bg-surface-hover hover:text-foreground focus-ring"
+          >
+            <ChevronsRight size={14} strokeWidth={1.5} />
+          </button>
+        </DirectionalTooltip>
+        <span className="text-[10px] tabnum text-tertiary">{slides.length}</span>
       </div>
+
+      <div
+        className={cn(
+          "flex min-h-0 min-w-[268px] flex-1 flex-col",
+          "transition-opacity duration-150 ease-out",
+          collapsed ? "pointer-events-none opacity-0" : "opacity-100",
+        )}
+      >
+          <button
+            type="button"
+            onClick={() => setCollapsed(true)}
+            title="收起切片库"
+            className="group flex items-center gap-2 px-3 pb-2 pt-3 text-left focus-ring"
+          >
+            <div className="flex h-6 w-6 items-center justify-center rounded border border-border text-tertiary transition-colors group-hover:text-foreground">
+              <SlidersHorizontal size={13} strokeWidth={1.5} />
+            </div>
+            <div className="text-[11px] font-medium uppercase tracking-[0.12em] text-tertiary transition-colors group-hover:text-foreground">
+              切片库
+            </div>
+            <span className="ml-auto text-[11px] tabnum text-tertiary">
+              {shown.length}/{slides.length}
+            </span>
+            <ChevronsLeft
+              size={13}
+              strokeWidth={1.5}
+              className="text-tertiary opacity-0 transition-opacity group-hover:opacity-100"
+            />
+          </button>
 
       <div className="px-3">
         <CompactSearchBar value={q} onChange={setQ} placeholder="搜索病例 / 编号" />
@@ -115,7 +171,7 @@ export function SlideList({
           {teeth.length > 1 && (
             <div className="w-[86px] shrink-0">
               <SpringSelect
-                options={[{ value: "all", label: "牙位" }, ...teeth.map((t) => ({ value: t, label: t }))]}
+                options={[{ value: "all", label: "编号" }, ...teeth.map((t) => ({ value: t, label: t }))]}
                 value={tooth}
                 onChange={setTooth}
                 label=""
@@ -125,7 +181,7 @@ export function SlideList({
         </div>
       </div>
 
-      <div className="mt-2 flex-1 overflow-y-auto px-2 pb-2">
+      <div className="mt-2 min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-2">
         {loading &&
           Array.from({ length: 6 }).map((_, i) => (
             <div key={i} className="mb-1 flex gap-2 rounded-lg p-2">
@@ -154,7 +210,8 @@ export function SlideList({
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
                 <span className="truncate text-xs font-medium text-foreground">
-                  {s.case_no} · {s.tooth}
+                  {s.case_no}
+                  {s.tooth ? ` · ${s.tooth}` : ""}
                 </span>
                 {s.site && (
                   <Badge tone="neutral" className="h-5 shrink-0 px-2 text-[10px]">
@@ -170,7 +227,7 @@ export function SlideList({
         ))}
       </div>
 
-      <div className="border-t border-border p-2">
+      <div className="shrink-0 border-t border-border p-2">
         <div className="truncate px-1 pb-1 text-[10px] text-tertiary" title={root}>
           {root || "未选择数据目录"}
         </div>
@@ -184,6 +241,22 @@ export function SlideList({
           >
             更换目录
           </Button>
+          <DirectionalTooltip content="重新扫描数据目录" side="top" delayDuration={260}>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 w-8 px-0"
+              aria-label="重新扫描"
+              disabled={loading}
+              onClick={onReload}
+            >
+              {loading ? (
+                <Loader2 size={13} strokeWidth={1.5} className="animate-spin" />
+              ) : (
+                <RefreshCw size={13} strokeWidth={1.5} />
+              )}
+            </Button>
+          </DirectionalTooltip>
           <DirectionalTooltip content="设置" side="top" delayDuration={260}>
             <Button
               variant="outline"
@@ -196,6 +269,7 @@ export function SlideList({
             </Button>
           </DirectionalTooltip>
         </div>
+      </div>
       </div>
     </aside>
   );

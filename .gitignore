@@ -12,6 +12,9 @@ dist
 dist-ssr
 *.local
 
+# Last version handed to a bundler; see scripts/bump-version.mjs
+.build-version
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
