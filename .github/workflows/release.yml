@@ -1,0 +1,39 @@
+name: Release
+
+# Pushing a tag such as v1.3.0 builds the Windows installer from exactly that
+# commit and attaches it to a *draft* GitHub release. Nothing becomes public
+# until the release notes are written and the draft is published by hand.
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    name: Windows installer
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: TT SlideViewer ${{ github.ref_name }}
+          releaseBody: |
+            Built from tag ${{ github.ref_name }} by GitHub Actions from the public source.
+            Release notes are added before the release is published.
+          releaseDraft: true
+          prerelease: false
+          args: --target x86_64-pc-windows-msvc
