@@ -1,4 +1,4 @@
-import { Database, FolderOpen, Gauge, Monitor, Moon, Sun } from "lucide-react";
+import { Database, FolderOpen, Keyboard, Monitor, Moon, Settings as SettingsIcon, Sun } from "lucide-react";
 import { MorphingDialog } from "@/components/ui/MorphingDialog";
 import { Button } from "@/components/ui/Button";
 import { SpringSelect } from "@/components/ui/SpringSelect";
@@ -14,6 +14,8 @@ interface Props {
   setCacheMb: (v: number) => void;
   showStatus: boolean;
   setShowStatus: (v: boolean) => void;
+  showCache: boolean;
+  setShowCache: (v: boolean) => void;
   defaultZoom: string;
   setDefaultZoom: (v: string) => void;
   quality: string;
@@ -21,6 +23,7 @@ interface Props {
   theme: ThemeChoice;
   setTheme: (v: ThemeChoice) => void;
   annotated: number;
+  onOpenHelp: () => void;
 }
 
 const CACHE_OPTIONS = [128, 256, 400, 640, 1024, 2048].map((v) => ({
@@ -74,14 +77,14 @@ function ThemePicker({
     { v: "system", label: "跟随系统", icon: <Monitor size={15} strokeWidth={1.5} /> },
   ];
   return (
-    <div className="flex gap-2">
+    <div className="flex flex-wrap gap-2">
       {items.map((it) => (
         <button
           key={it.v}
           onClick={() => onChange(it.v)}
           aria-pressed={value === it.v}
           className={
-            "flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs transition-colors focus-ring cursor-pointer " +
+            "flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs transition-colors focus-ring " +
             (value === it.v
               ? "border-primary bg-accent-dim text-primary"
               : "border-border bg-background text-muted-foreground hover:border-border-hover hover:text-foreground")
@@ -104,6 +107,8 @@ export function SettingsDialog({
   setCacheMb,
   showStatus,
   setShowStatus,
+  showCache,
+  setShowCache,
   defaultZoom,
   setDefaultZoom,
   quality,
@@ -111,6 +116,7 @@ export function SettingsDialog({
   theme,
   setTheme,
   annotated,
+  onOpenHelp,
 }: Props) {
   return (
     <MorphingDialog
@@ -118,31 +124,39 @@ export function SettingsDialog({
       onClose={onClose}
       title="设置"
       subtitle="数据目录只读，偏好保存在本机"
-      icon={<Gauge size={16} strokeWidth={1.5} />}
+      icon={<SettingsIcon size={16} strokeWidth={1.5} />}
       widthClass="max-w-[560px]"
-      bodyClassName="max-h-[64vh] overflow-y-auto px-5 py-2"
+      bodyClassName="px-5 py-2"
+      footer={
+        <Button variant="primary" size="sm" onClick={onClose}>
+          完成
+        </Button>
+      }
     >
       <Row title="外观" desc="浅色 / 深色 / 跟随系统">
         <ThemePicker value={theme} onChange={setTheme} />
       </Row>
 
-      <Row title="数据目录" desc="MIRAX 病例库，只读挂载">
+      <Row title="数据目录" desc="MIRAX 病例库，只读">
         <div className="flex items-center gap-2">
-          <div className="min-w-0 flex-1 truncate rounded-lg border border-border bg-background px-2.5 py-1.5 text-[11px] text-muted-foreground">
+          <div
+            className="min-w-0 flex-1 truncate rounded-lg border border-border bg-background px-2.5 py-1.5 text-[11px] text-muted-foreground"
+            title={root}
+          >
             {root || "未选择"}
           </div>
           <Button
             variant="secondary"
             size="sm"
-            leftIcon={<FolderOpen size={14} strokeWidth={1.5} />}
+            leftIcon={root ? undefined : <FolderOpen size={14} strokeWidth={1.5} />}
             onClick={onPickRoot}
           >
-            选择
+            {root ? "更换" : "选择"}
           </Button>
         </div>
       </Row>
 
-      <Row title="瓦片缓存" desc="LRU 位图预算，超出即释放">
+      <Row title="缓存上限" desc="解码后瓦片占用的内存，超出即释放最久未用的">
         <div className="w-[160px]">
           <SpringSelect
             options={CACHE_OPTIONS}
@@ -157,7 +171,7 @@ export function SettingsDialog({
         title="画质"
         desc={
           quality === "ultra"
-            ? "始终读 L0：最清晰，内存与解码开销最大"
+            ? "始终读最高分辨率层：最清晰，内存与解码开销最大"
             : quality === "high"
               ? "比标准再细一层，约 4 倍数据量"
               : "按屏幕分辨率选层，从不上采样"
@@ -179,8 +193,17 @@ export function SettingsDialog({
         </div>
       </Row>
 
-      <Row title="状态栏" desc="级别 / 坐标 / 缓存命中">
-        <Switch checked={showStatus} onChange={setShowStatus} label="显示底部状态栏" />
+      <Row title="状态栏" desc="级别 / 缩放 / 分辨率 / 坐标">
+        <div className="flex flex-col gap-2.5">
+          <Switch checked={showStatus} onChange={setShowStatus} label="显示底部状态栏" />
+          <Switch checked={showCache} onChange={setShowCache} label="显示缓存统计（排查问题时用）" />
+        </div>
+      </Row>
+
+      <Row title="快捷键" desc="缩放、工具、标注与导出">
+        <Button variant="secondary" size="sm" leftIcon={<Keyboard size={14} strokeWidth={1.5} />} onClick={onOpenHelp}>
+          查看快捷键
+        </Button>
       </Row>
 
       <Row title="标注存储" desc="保存在系统应用数据目录">
@@ -194,15 +217,9 @@ export function SettingsDialog({
         <div className="text-[11px] leading-relaxed text-tertiary">
           {`TT SlideViewer v${__APP_VERSION__}`} · Tauri 2 + Canvas 2D
           <br />
-          支持 9 级金字塔、µm 级测量与批注，数据目录只读。
+          仅供科研与教学使用，不用于临床诊断。
         </div>
       </Row>
-
-      <div className="flex items-center justify-end gap-2 pt-4">
-        <Button variant="primary" size="sm" onClick={onClose}>
-          完成
-        </Button>
-      </div>
     </MorphingDialog>
   );
 }

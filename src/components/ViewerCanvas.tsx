@@ -6,20 +6,22 @@ import {
   useRef,
   useState,
 } from "react";
-import { Plus, Trash2 } from "lucide-react";
+import { Plus, Trash2, Type } from "lucide-react";
 import { getTiles } from "@/lib/ipc";
 import { TileCache, tileCache } from "@/lib/tileCache";
 import { SeamMap, type SeamTable } from "@/lib/seam";
-import { shadeOffsetAt, type ShadeTable } from "@/lib/shade";
 import {
   clamp,
+  DEFAULT_GRID_H,
+  DEFAULT_GRID_W,
+  DEFAULT_TILE_H,
+  DEFAULT_TILE_W,
   fitScale,
   formatUm,
+  layer0Distance,
   layer0ToScreen,
   pickLevel,
   screenToLayer0,
-  TILE_H,
-  TILE_W,
   visibleLayer0,
   zoomAt,
   type Rect,
@@ -41,6 +43,10 @@ export interface ViewerHandle {
   setViewport: (vp: Viewport) => void;
   getViewport: () => Viewport;
   getSize: () => { w: number; h: number };
+  /** layer-0 point currently at the centre of the viewport */
+  getCenter: () => Pt;
+  /** show `scale` screen px per layer-0 px, with layer-0 point `p` at the centre */
+  setCenter: (p: Pt, scale: number) => void;
   cancel: () => void;
   exportImage: (rect: Rect | null, targetLevel?: number) => Promise<Blob | null>;
 }
@@ -54,17 +60,23 @@ interface Props {
   canvasH: number;
   /** per-level scanner-overlap table; null = nominal tile grid */
   seamTable?: SeamTable | null;
-  /** per-tile exposure offsets; null = raw tiles */
-  shadeTable?: ShadeTable | null;
   /** 0 = standard, 1 = one level finer, 8 = always layer 0 */
   levelBias?: number;
-  /** experimental: crop every seam by the same amount (layer-0 px) */
-  seamUniform?: { row: number; col: number } | null;
+  /**
+   * Tile size and index grid of this slide, as reported by slide_info from
+   * Slidedat.ini. They differ between scanners, so nothing here may assume
+   * the defaults.
+   */
+  tileW?: number;
+  tileH?: number;
+  gridW?: number;
+  gridH?: number;
+  /** hold-Space panning: a drag pans whatever tool is active */
+  forcePan?: boolean;
   /** click-to-mark mode: hover snaps to the nearest tile boundary */
   seamPick?: boolean;
   onSeamPick?: (axis: "row" | "col", index: number, level: number, at: { x: number; y: number }) => void;
   tool: Tool;
-  measureMode: boolean;
   annotations: Annotation[];
   color: string;
   selectedId: string | null;
@@ -76,7 +88,8 @@ interface Props {
   onSelect: (id: string | null) => void;
   onTextRequest: (p: Pt) => void;
   onEditText: (id: string) => void;
-  onReady?: () => void;
+  /** a tile batch could not be read (for example the data folder went away) */
+  onTileError?: (message: string) => void;
 }
 
 /** Read a theme token as a canvas-usable color; falls back if missing. */
@@ -116,6 +129,53 @@ function inRect(p: Pt, r: Rect, pad = 0) {
     p.y >= r.y - pad &&
     p.y <= r.y + r.h + pad
   );
+}
+
+function normRect(a: Pt, b: Pt): Rect {
+  return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(b.x - a.x), h: Math.abs(b.y - a.y) };
+}
+
+/** Distance from the pointer to the outline of rectangle `r` (positive inside as well). */
+function distToRectOutline(p: Pt, r: Rect) {
+  const dx = Math.max(r.x - p.x, 0, p.x - (r.x + r.w));
+  const dy = Math.max(r.y - p.y, 0, p.y - (r.y + r.h));
+  if (dx > 0 || dy > 0) return Math.hypot(dx, dy);
+  return Math.min(p.x - r.x, r.x + r.w - p.x, p.y - r.y, r.y + r.h - p.y);
+}
+
+function distToPolyline(p: Pt, pts: Pt[]) {
+  let best = Infinity;
+  for (let i = 0; i + 1 < pts.length; i++) {
+    best = Math.min(best, dist(p, closestOnSeg(p, pts[i], pts[i + 1])));
+  }
+  return best;
+}
+
+function isShape(t: Annotation["type"]) {
+  return t === "rect" || t === "arrow" || t === "freehand";
+}
+
+/**
+ * Does the pointer touch a shape?  An unselected shape answers only on its
+ * outline, so the area it encloses stays free for panning; once selected it
+ * answers anywhere inside as well, which is what makes it draggable.
+ */
+function shapeHit(p: Pt, a: Annotation, vp: Viewport, selected: boolean): boolean {
+  const pts = a.points.map((q) => layer0ToScreen(vp, q.x, q.y));
+  if (a.type === "rect" && pts.length >= 2) {
+    const r = normRect(pts[0], pts[1]);
+    return selected ? inRect(p, r, 6) : distToRectOutline(p, r) <= 6;
+  }
+  return pts.length >= 2 && distToPolyline(p, pts) <= (selected ? 9 : 6);
+}
+
+/** Stroke the current path with a wide translucent band: the selected state of a line. */
+function selectionHalo(c: CanvasRenderingContext2D) {
+  c.save();
+  c.strokeStyle = "rgba(0,0,0,0.28)";
+  c.lineWidth = 6;
+  c.stroke();
+  c.restore();
 }
 
 function roundRect(
@@ -168,7 +228,9 @@ function measureLabel(
 ): Box {
   const p0 = layer0ToScreen(vp, points[0].x, points[0].y);
   const p1 = layer0ToScreen(vp, points[1].x, points[1].y);
-  const um = Math.hypot(points[1].x - points[0].x, points[1].y - points[0].y) * mpp;
+  // measured on the image as displayed, so a line across a photo boundary
+  // does not include the band the stitch correction removed
+  const um = layer0Distance(vp, points[0], points[1]) * mpp;
   const text = formatUm(um);
   let nx = -(p1.y - p0.y);
   let ny = p1.x - p0.x;
@@ -212,6 +274,7 @@ type Hit =
   | { kind: "line"; id: string; t: number }
   | { kind: "end"; id: string; which: 0 | 1 }
   | { kind: "text"; id: string }
+  | { kind: "shape"; id: string }
   | { kind: "mark"; id: string; index: number };
 
 type Gesture =
@@ -220,6 +283,7 @@ type Gesture =
   | { kind: "draw"; pts: Pt[] }
   | { kind: "label"; id: string; x: number; y: number; off: [number, number] }
   | { kind: "move"; id: string; x: number; y: number; from: Pt }
+  | { kind: "moveshape"; id: string; x: number; y: number; from: Pt[] }
   | { kind: "end"; id: string; which: 0 | 1; other: Pt };
 
 export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanvas(
@@ -234,10 +298,14 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     canvasW,
     canvasH,
     seamTable,
-    shadeTable,
     levelBias = 0,
-    seamUniform,
+    tileW = DEFAULT_TILE_W,
+    tileH = DEFAULT_TILE_H,
+    gridW = DEFAULT_GRID_W,
+    gridH = DEFAULT_GRID_H,
+    forcePan = false,
     seamPick,
+    onTileError,
     onSeamPick,
     tool,
     annotations,
@@ -251,9 +319,10 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     onSelect,
     onTextRequest,
     onEditText,
-    onReady,
   } = props;
 
+  /** index of the deepest pyramid level this slide has */
+  const topLevel = levels.length ? Math.max(...levels) : 0;
   const wrapRef = useRef<HTMLDivElement>(null);
   const tileRef = useRef<HTMLCanvasElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
@@ -287,14 +356,16 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
   /** seam map cache keyed by "level|rev" so the draw loop does not re-sort */
   const seamRef = useRef(new Map<string, SeamMap>());
   const seamRevRef = useRef(0);
+  const onStatusRef = useRef(onStatus);
+  onStatusRef.current = onStatus;
   const onViewRef = useRef(onView);
   onViewRef.current = onView;
+  const onTileErrorRef = useRef(onTileError);
+  onTileErrorRef.current = onTileError;
   /** boundary the pointer is currently snapped to (seam-pick mode) */
   const seamHoverRef = useRef<{ axis: "row" | "col"; index: number; at: number } | null>(null);
   /** in-flight seam-pick gesture: a press may become a strike along the seam */
   const seamDragRef = useRef<{ axis: "row" | "col"; index: number; x: number; y: number; moved: boolean } | null>(null);
-  const shadeRef = useRef<ShadeTable | null>(null);
-  shadeRef.current = shadeTable ?? null;
   const [markArm, setMarkArm] = useState(false);
 
   const markDirty = useCallback(() => {
@@ -312,7 +383,7 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     const s = vp.scale * step;
     let centre: { x: number; y: number } | null = null;
     if (s > 0 && w > 0 && h > 0) {
-      const old = seamRef.current.get(`${k}|${seamRevRef.current}|${seamUniform?.row ?? 0}x${seamUniform?.col ?? 0}`);
+      const old = seamRef.current.get(`${k}|${seamRevRef.current}`);
       centre = old
         ? old.fromCorrected((w / 2 - vp.tx) / s, (h / 2 - vp.ty) / s)
         : { x: ((w / 2 - vp.tx) / s) * step, y: ((h / 2 - vp.ty) / s) * step };
@@ -320,29 +391,14 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     seamRevRef.current += 1;
     seamRef.current.clear();
     if (centre && s > 0 && w > 0 && h > 0) {
-      const probe = new SeamMap(
-        seamTable ?? null,
-        step,
-        Math.ceil(w / (TILE_W * step)) + 3,
-        Math.ceil(h / (TILE_H * step)) + 3,
-        null,
-      );
-      const c = probe.toCorrected(centre.x, centre.y);
+      const c = seamMapFor(k).toCorrected(centre.x, centre.y);
       vpRef.current = { ...vp, tx: w / 2 - c.x * s, ty: h / 2 - c.y * s };
       onViewRef.current(vpRef.current, sizeRef.current);
     }
     dirtyRef.current = true;
-  }, [seamTable, seamUniform]);
-
-  // The exposure offset is baked into the decoded bitmap, so a change of table
-  // invalidates every cached tile.
-  const shadePrevRef = useRef<ShadeTable | null>(null);
-  useEffect(() => {
-    if (shadePrevRef.current === (shadeTable ?? null)) return;
-    shadePrevRef.current = shadeTable ?? null;
-    if (shadeTable) tileCache.clear();
-    dirtyRef.current = true;
-  }, [shadeTable]);
+    // seamMapFor closes over this table; it is re-read on every change of it
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seamTable]);
 
   const effective = useCallback((a: Annotation): Annotation => {
     const live = liveRef.current;
@@ -355,18 +411,17 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
   const seamMapFor = useCallback(
     (k: number) => {
       const step = 1 << k;
-      const nCols = Math.ceil(canvasW / (TILE_W * step)) + 2;
-      const nRows = Math.ceil(canvasH / (TILE_H * step)) + 2;
-      const uk = `${seamUniform?.row ?? 0}x${seamUniform?.col ?? 0}`;
-      const key = `${k}|${seamRevRef.current}|${uk}`;
+      const nCols = Math.ceil(canvasW / (tileW * step)) + 2;
+      const nRows = Math.ceil(canvasH / (tileH * step)) + 2;
+      const key = `${k}|${seamRevRef.current}`;
       let m = seamRef.current.get(key);
       if (!m) {
-        m = new SeamMap(seamTable ?? null, step, nCols, nRows, seamUniform ?? null);
+        m = new SeamMap(seamTable ?? null, step, nCols, nRows, tileW, tileH);
         seamRef.current.set(key, m);
       }
       return m;
     },
-    [canvasW, canvasH, seamTable, seamUniform],
+    [canvasW, canvasH, seamTable, tileH, tileW],
   );
 
   /** Nearest tile boundary to a screen point, within `pad` px. */
@@ -379,10 +434,10 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
       if (!(s > 0)) return null;
       const cx = (px - vp.tx) / s;
       const cy = (py - vp.ty) / s;
-      const gx = seam ? seam.indexAtX(cx) : Math.floor(cx / TILE_W);
-      const gy = seam ? seam.indexAtY(cy) : Math.floor(cy / TILE_H);
-      const offX = (i: number) => (seam ? seam.offX(i) : i * TILE_W);
-      const offY = (i: number) => (seam ? seam.offY(i) : i * TILE_H);
+      const gx = seam ? seam.indexAtX(cx) : Math.floor(cx / tileW);
+      const gy = seam ? seam.indexAtY(cy) : Math.floor(cy / tileH);
+      const offX = (i: number) => (seam ? seam.offX(i) : i * tileW);
+      const offY = (i: number) => (seam ? seam.offY(i) : i * tileH);
       const best = { d: pad + 1, hit: null as null | { axis: "row" | "col"; index: number; at: number } };
       for (const [i, key] of [
         [gx, gx - 1],
@@ -488,8 +543,8 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
               if (y1 <= y0 || yr.s1 <= yr.s0) continue;
               ctx.drawImage(
                 bmp,
-                xr.s0 - gx * TILE_W,
-                yr.s0 - gy * TILE_H,
+                xr.s0 - gx * tileW,
+                yr.s0 - gy * tileH,
                 xr.s1 - xr.s0,
                 yr.s1 - yr.s0,
                 x0,
@@ -504,16 +559,14 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
         // A coarse cached ancestor is only a transient loading fallback. The
         // final pixels above always use the exact multi-segment geometry.
         let drawn = false;
-        for (let d = 1; d <= 5 && k + d <= 8; d++) {
-          const parent = levels[levels.length - 1];
-          if (k + d > (parent ?? 8)) break;
+        for (let d = 1; k + d <= topLevel; d++) {
           const pk = k + d;
           const px = gx >> d;
           const py = gy >> d;
           const pb = tileCache.peek(TileCache.key(slideId, pk, px, py));
           if (pb) {
-            const qw = TILE_W / (1 << d);
-            const qh = TILE_H / (1 << d);
+            const qw = tileW / (1 << d);
+            const qh = tileH / (1 << d);
             ctx.imageSmoothingEnabled = true;
             ctx.drawImage(
               pb,
@@ -706,17 +759,16 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
         if (a.text) oc.fillText(a.text, Math.min(p.x, q.x), Math.min(p.y, q.y) - 5);
       } else if (a.type === "arrow" && pts.length >= 2) {
         const [p, q] = pts;
-        oc.beginPath();
-        oc.moveTo(p.x, p.y);
-        oc.lineTo(q.x, q.y);
-        oc.stroke();
         const ang = Math.atan2(q.y - p.y, q.x - p.x);
         const hl = 9;
         oc.beginPath();
+        oc.moveTo(p.x, p.y);
+        oc.lineTo(q.x, q.y);
         oc.moveTo(q.x, q.y);
         oc.lineTo(q.x - hl * Math.cos(ang - 0.4), q.y - hl * Math.sin(ang - 0.4));
         oc.moveTo(q.x, q.y);
         oc.lineTo(q.x - hl * Math.cos(ang + 0.4), q.y - hl * Math.sin(ang + 0.4));
+        if (isSel) selectionHalo(oc);
         oc.stroke();
         oc.font = LABEL_FONT;
         if (a.text) oc.fillText(a.text, q.x + 6, q.y - 6);
@@ -724,7 +776,20 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
         oc.beginPath();
         oc.moveTo(pts[0].x, pts[0].y);
         for (let i = 1; i < pts.length; i++) oc.lineTo(pts[i].x, pts[i].y);
+        if (isSel) selectionHalo(oc);
         oc.stroke();
+      }
+      if (isSel && (a.type === "arrow" || a.type === "freehand")) {
+        // handles on the end points: the visible sign that the shape is selected
+        for (const q of [pts[0], pts[pts.length - 1]]) {
+          oc.fillStyle = "#ffffff";
+          oc.strokeStyle = a.color || accent;
+          oc.lineWidth = 1.5;
+          oc.beginPath();
+          oc.rect(q.x - 4.5, q.y - 4.5, 9, 9);
+          oc.fill();
+          oc.stroke();
+        }
       }
     }
 
@@ -809,7 +874,11 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
         const tw = tb.offsetWidth || 132;
         const th = tb.offsetHeight || 30;
         const x = clamp(box.x + box.w / 2 - tw / 2, 6, Math.max(6, w - tw - 6));
-        const y = clamp(box.y - th - 8, 6, Math.max(6, h - th - 6));
+        const maxY = Math.max(6, h - th - 6);
+        // Above the shape; but a shape at the top edge of the view must not
+        // have its own toolbar sitting on it (it would take the presses meant
+        // for the shape and hide its caption), so then it goes underneath.
+        const y = box.y - th - 8 >= 6 ? box.y - th - 8 : clamp(box.y + box.h + 8, 6, maxY);
         tb.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
         tb.style.visibility = "visible";
       }
@@ -836,7 +905,7 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     }
 
     oc.restore();
-  }, [annotations, color, effective, levels, mpp, seamMapFor, seamPick, selectedId, slideId, tool]);
+  }, [annotations, color, effective, levelBias, levels, mpp, seamMapFor, seamPick, selectedId, slideId, tileH, tileW, tool]);
 
   /* --------------------------------------------------------------- fetching */
 
@@ -846,10 +915,10 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
       // Coarse overview levels legitimately extend past the level-0 canvas
       // (they carry the slide background), so only clamp to the grid and to
       // non-negative coordinates.
-      const a = Math.max(0, Math.min(gx0, 295));
-      const b = Math.max(0, Math.min(gy0, 791));
-      const c = Math.max(0, Math.min(gx1, 295));
-      const d = Math.max(0, Math.min(gy1, 791));
+      const a = Math.max(0, Math.min(gx0, gridW - 1));
+      const b = Math.max(0, Math.min(gy0, gridH - 1));
+      const c = Math.max(0, Math.min(gx1, gridW - 1));
+      const d = Math.max(0, Math.min(gy1, gridH - 1));
       if (c < a || d < b) return Promise.resolve();
       const absentKey = `${slideId}|${k}`;
       let known = absentRef.current.get(absentKey);
@@ -872,32 +941,35 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
       if (prev && now - prev < 4000) return Promise.resolve();
       inflight.current.set(tag, now);
       const knownCells = known;
-      return getTiles(slideId, k, a, b, c, d)
-        .then(async (list) => {
+      // One batch returns at most 600 tiles (backend cap). A large viewport
+      // that is finely supersampled asks for more than that, so sweep it in
+      // strips that cannot reach the cap: everything past the cap would
+      // otherwise be taken for "no such tile" and never be requested again.
+      const rowsPerBatch = Math.max(1, Math.floor(400 / (c - a + 1)));
+      const run = async () => {
+        for (let y0 = b; y0 <= d; y0 += rowsPerBatch) {
+          const y1 = Math.min(y0 + rowsPerBatch - 1, d);
+          const list = await getTiles(slideId, k, a, y0, c, y1);
           await Promise.all(
-            list.map((t) =>
-              tileCache.put(
-                TileCache.key(slideId, k, t.x, t.y),
-                t.data,
-                shadeOffsetAt(shadeRef.current, k, t.x, t.y),
-              ),
-            ),
+            list.map((t) => tileCache.put(TileCache.key(slideId, k, t.x, t.y), t.data)),
           );
-          // Anything we asked for and did not get back does not exist at this
-          // level; remember it so the loop stops polling an empty region.
+          // Anything this strip asked for and did not get back does not exist
+          // at this level; remember it so the loop stops polling an empty region.
           const got = new Set(list.map((t) => `${t.x},${t.y}`));
-          for (let y = b; y <= d; y++) {
+          for (let y = y0; y <= y1; y++) {
             for (let x = a; x <= c; x++) {
               const cell = `${x},${y}`;
               if (!got.has(cell)) knownCells.add(cell);
             }
           }
           if (list.length) markDirty();
-        })
-        .catch(() => undefined)
+        }
+      };
+      return run()
+        .catch((e) => onTileErrorRef.current?.(String(e)))
         .finally(() => inflight.current.delete(tag));
     },
-    [levels, markDirty, slideId],
+    [gridH, gridW, levels, markDirty, slideId],
   );
 
   const scheduleFetch = useCallback(() => {
@@ -909,16 +981,26 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     const k = pickLevel(levels, vp.scale, levelBias);
     const step = 1 << k;
     const s = vp.scale * step;
-    const gx0 = Math.floor((0 - vp.tx) / (TILE_W * s)) - 2;
-    const gy0 = Math.floor((0 - vp.ty) / (TILE_H * s)) - 2;
-    const gx1 = Math.ceil((w - vp.tx) / (TILE_W * s)) + 2;
-    const gy1 = Math.ceil((h - vp.ty) / (TILE_H * s)) + 2;
+    const gx0 = Math.floor((0 - vp.tx) / (tileW * s)) - 2;
+    const gy0 = Math.floor((0 - vp.ty) / (tileH * s)) - 2;
+    const gx1 = Math.ceil((w - vp.tx) / (tileW * s)) + 2;
+    const gy1 = Math.ceil((h - vp.ty) / (tileH * s)) + 2;
     ensure(k, gx0, gy0, gx1, gy1);
     // keep a coarser level hot: it is the fallback while zooming
-    if (k < 8) ensure(Math.min(k + 2, 8), gx0 >> 2, gy0 >> 2, gx1 >> 2, gy1 >> 2);
-  }, [ensure, levels]);
+    if (k < topLevel) ensure(Math.min(k + 2, topLevel), gx0 >> 2, gy0 >> 2, gx1 >> 2, gy1 >> 2);
+  }, [ensure, levelBias, levels, tileH, tileW, topLevel]);
 
   /* ---------------------------------------------------------------- loop */
+
+  /** Publish the readout for the current view and pointer position. */
+  const emitStatus = useCallback(() => {
+    onStatusRef.current({
+      level: levelRef.current,
+      scale: vpRef.current.scale,
+      x: hoverRef.current.x,
+      y: hoverRef.current.y,
+    });
+  }, []);
 
   useEffect(() => {
     let stopped = false;
@@ -951,12 +1033,7 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
         const now = performance.now();
         if (now - lastEmit.current > 90) {
           lastEmit.current = now;
-          onStatus({
-            level: levelRef.current,
-            scale: vpRef.current.scale,
-            x: hoverRef.current.x,
-            y: hoverRef.current.y,
-          });
+          emitStatus();
           onView(vpRef.current, sizeRef.current);
         }
         scheduleFetch();
@@ -968,7 +1045,7 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
       stopped = true;
       cancelAnimationFrame(rafRef.current);
     };
-  }, [draw, onStatus, onView, scheduleFetch]);
+  }, [draw, emitStatus, onView, scheduleFetch]);
 
   /* ------------------------------------------------------------- resizing */
 
@@ -983,15 +1060,15 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
         initRef.current = true;
         fitNow();
         // coarse pass first: whole slide at the lowest resolution
-        ensure(8, 0, 0, Math.ceil(canvasW / (TILE_W << 8)), Math.ceil(canvasH / (TILE_H << 8)));
-        onReady?.();
+        const deep = 1 << topLevel;
+        ensure(topLevel, 0, 0, Math.ceil(canvasW / (tileW * deep)), Math.ceil(canvasH / (tileH * deep)));
       }
       markDirty();
     });
     ro.observe(el);
     return () => ro.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [canvasW, canvasH, ensure]);
+  }, [canvasW, canvasH, ensure, tileH, tileW, topLevel]);
 
   const fitNow = useCallback(() => {
     const { w, h } = sizeRef.current;
@@ -1037,6 +1114,20 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
       },
       getViewport: () => ({ ...vpRef.current }),
       getSize: () => ({ ...sizeRef.current }),
+      getCenter: () => {
+        const { w, h } = sizeRef.current;
+        return screenToLayer0(vpDraw.current, w / 2, h / 2);
+      },
+      setCenter: (p, scale) => {
+        const { w, h } = sizeRef.current;
+        // Place a layer-0 point through the geometry of the level this scale
+        // is drawn at, so the content point stays put when the stitch table
+        // arrives and the grid is remapped.
+        const probe = seamMapFor(pickLevel(levels, scale, levelBias));
+        const c = layer0ToScreen({ scale, tx: 0, ty: 0, seam: probe }, p.x, p.y);
+        vpRef.current = { scale, tx: w / 2 - c.x, ty: h / 2 - c.y };
+        markDirty();
+      },
       cancel: () => {
         gestureRef.current = null;
         liveRef.current = null;
@@ -1106,8 +1197,8 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
                 if (sw <= 0 || sh <= 0) continue;
                 cx.drawImage(
                   bmp,
-                  xr.s0 - gx * TILE_W,
-                  yr.s0 - gy * TILE_H,
+                  xr.s0 - gx * tileW,
+                  yr.s0 - gy * tileH,
                   sw,
                   sh,
                   xr.d0 - c0.x,
@@ -1122,7 +1213,7 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
         return new Promise((res) => cv.toBlob((b) => res(b), "image/png"));
       },
     }),
-    [ensure, fitNow, levels, markDirty, minScale, scheduleFetch, seamMapFor, slideId],
+    [ensure, fitNow, levelBias, levels, markDirty, minScale, scheduleFetch, seamMapFor, slideId, tileH, tileW],
   );
 
   /* --------------------------------------------------------------- pointer */
@@ -1150,6 +1241,7 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
           if (dist(p, p0) <= 8) return { kind: "end", id: a.id, which: 0 };
           if (dist(p, p1) <= 8) return { kind: "end", id: a.id, which: 1 };
         }
+        if (isShape(a.type) && shapeHit(p, a, vp, true)) return { kind: "shape", id: a.id };
       }
       for (let i = annotations.length - 1; i >= 0; i--) {
         const a = effective(annotations[i]);
@@ -1165,6 +1257,8 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
           }
           const near = closestOnSeg(p, p0, p1);
           if (dist(p, near) <= 6) return { kind: "line", id: a.id, t: segT(p, p0, p1) };
+        } else if (isShape(a.type) && shapeHit(p, a, vp, false)) {
+          return { kind: "shape", id: a.id };
         } else if (a.type === "text" && a.points.length && (a.text ?? "").trim()) {
           const box = textBox(oc, vp, a);
           if (inRect(p, box.rect, 3)) return { kind: "text", id: a.id };
@@ -1231,8 +1325,8 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     }
     const w0 = screenToLayer0(vpDraw.current, p.x, p.y);
 
-    // middle / right button always pans
-    if (e.button === 1 || e.button === 2) {
+    // middle / right button always pans, and so does any button while Space is held
+    if (e.button === 1 || e.button === 2 || forcePan) {
       startPan(e, p);
       return;
     }
@@ -1244,6 +1338,18 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
       // depends on which part was hit.
       if (hit.id !== selectedId) onSelect(hit.id);
       const a = effective(annotations.find((x) => x.id === hit.id)!);
+      if (hit.kind === "shape") {
+        // Dragging a shape moves it; a click without a drag only selects it.
+        gestureRef.current = {
+          kind: "moveshape",
+          id: a.id,
+          x: p.x,
+          y: p.y,
+          from: a.points.map((q) => ({ ...q })),
+        };
+        wrapRef.current.setPointerCapture(e.pointerId);
+        return;
+      }
       if (hit.kind === "label" && a.type === "measure") {
         gestureRef.current = {
           kind: "label",
@@ -1335,6 +1441,12 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     }
     const w0 = screenToLayer0(vpDraw.current, p.x, p.y);
     hoverRef.current = { x: Math.round(w0.x), y: Math.round(w0.y) };
+    // The readout follows the pointer on a still image too, which is exactly
+    // when nothing redraws and this loop would otherwise stay silent.
+    if (!gestureRef.current && performance.now() - lastEmit.current > 50) {
+      lastEmit.current = performance.now();
+      emitStatus();
+    }
     const g = gestureRef.current;
 
     if (!g) {
@@ -1348,7 +1460,7 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
             ? "move"
             : hit
               ? "pointer"
-              : tool === "pan"
+              : tool === "pan" || forcePan
                 ? "grab"
                 : "crosshair";
       }
@@ -1401,6 +1513,17 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
             },
           ],
         },
+      };
+      markDirty();
+      return;
+    }
+    if (g.kind === "moveshape") {
+      const sc = vpDraw.current.scale || 1;
+      const dx = (p.x - g.x) / sc;
+      const dy = (p.y - g.y) / sc;
+      liveRef.current = {
+        id: g.id,
+        patch: { points: g.from.map((q) => ({ x: q.x + dx, y: q.y + dy })) },
       };
       markDirty();
     }
@@ -1470,7 +1593,17 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
       return;
     }
 
-    if (g.kind === "label" || g.kind === "end" || g.kind === "move") {
+    if (g.kind === "moveshape") {
+      const at = localPos(e);
+      if (Math.hypot(at.x - g.x, at.y - g.y) < 2) {
+        // a click without a drag only selects; nothing to commit
+        liveRef.current = null;
+        markDirty();
+        return;
+      }
+    }
+
+    if (g.kind === "label" || g.kind === "end" || g.kind === "move" || g.kind === "moveshape") {
       const live = liveRef.current;
       liveRef.current = null;
       if (live && live.id === g.id) onUpdateAnnotation(live.id, live.patch);
@@ -1500,7 +1633,7 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     <div
       ref={wrapRef}
       className="viewer-surface absolute inset-0"
-      style={{ cursor: tool === "pan" ? "grab" : "crosshair" }}
+      style={{ cursor: tool === "pan" || forcePan ? "grab" : "crosshair" }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
@@ -1575,6 +1708,20 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
                   }}
                 />
               ))}
+              <div className="mx-0.5 h-4 w-px bg-[var(--viewer-label-border)]" />
+            </>
+          )}
+          {isShape(sel.type) && (
+            <>
+              <button
+                type="button"
+                className={tbBtn}
+                title="给这个标注加一段备注"
+                onClick={() => onEditText(sel.id)}
+              >
+                <Type size={12} strokeWidth={1.8} />
+                备注
+              </button>
               <div className="mx-0.5 h-4 w-px bg-[var(--viewer-label-border)]" />
             </>
           )}

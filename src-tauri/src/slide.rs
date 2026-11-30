@@ -155,11 +155,11 @@ impl Slide {
                 continue;
             };
             let rgba = img.to_rgba8();
-            image::imageops::replace(
+            blit(
                 &mut canvas,
                 &rgba,
-                t.x as i64 * index::TILE_W as i64,
-                t.y as i64 * index::TILE_H as i64,
+                t.x as i64 * self.index.tile_w as i64,
+                t.y as i64 * self.index.tile_h as i64,
             );
         }
         // All thumbs crop to the tissue bbox so the strip fills the box
@@ -206,6 +206,25 @@ impl Slide {
         }
         Some((w, h, out.into_raw()))
     }
+}
+
+/// Draw `src` onto `dest` with its top-left corner at (x, y), keeping only
+/// the part that lands on the canvas.
+///
+/// `imageops::replace` panics when the source sticks out, which one edge tile
+/// of an unexpected size must not be allowed to do to a whole thumbnail.
+fn blit(dest: &mut image::RgbaImage, src: &image::RgbaImage, x: i64, y: i64) {
+    let (dw, dh) = (dest.width() as i64, dest.height() as i64);
+    let (sw, sh) = (src.width() as i64, src.height() as i64);
+    let left = (-x).max(0);
+    let top = (-y).max(0);
+    let right = (dw - x).min(sw);
+    let bottom = (dh - y).min(sh);
+    if right <= left || bottom <= top {
+        return; // entirely outside
+    }
+    let part = image::imageops::crop_imm(src, left as u32, top as u32, (right - left) as u32, (bottom - top) as u32);
+    image::imageops::replace(dest, &part.to_image(), (x + left) as i64, (y + top) as i64);
 }
 
 /// Read up to `len` bytes at `start`, returning whatever is available.

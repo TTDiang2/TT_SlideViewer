@@ -10,38 +10,6 @@ export interface CacheEntry {
   bytes: number;
 }
 
-/**
- * Add a constant to every channel. WebView2 decodes tiles as premultiplied
- * RGBA; alpha is always 255 here, so a plain per-channel add is exact.
- */
-async function shift(bmp: ImageBitmap, delta: number): Promise<ImageBitmap> {
-  const { width: w, height: h } = bmp;
-  const canvas: OffscreenCanvas | HTMLCanvasElement =
-    typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(w, h) : Object.assign(document.createElement("canvas"), { width: w, height: h });
-  const ctx = canvas.getContext("2d", { willReadFrequently: true }) as
-    | CanvasRenderingContext2D
-    | OffscreenCanvasRenderingContext2D
-    | null;
-  if (!ctx) return bmp;
-  ctx.drawImage(bmp, 0, 0);
-  try {
-    const img = ctx.getImageData(0, 0, w, h);
-    const d = img.data;
-    const add = delta * 1;
-    for (let i = 0; i < d.length; i += 4) {
-      d[i] = d[i] + add < 0 ? 0 : d[i] + add > 255 ? 255 : d[i] + add;
-      d[i + 1] = d[i + 1] + add < 0 ? 0 : d[i + 1] + add > 255 ? 255 : d[i + 1] + add;
-      d[i + 2] = d[i + 2] + add < 0 ? 0 : d[i + 2] + add > 255 ? 255 : d[i + 2] + add;
-    }
-    ctx.putImageData(img, 0, 0);
-  } catch {
-    return bmp;
-  }
-  const out = await createImageBitmap(canvas as CanvasImageSource);
-  bmp.close();
-  return out;
-}
-
 export class TileCache {
   private map = new Map<string, CacheEntry>();
   private bytes = 0;
@@ -73,18 +41,13 @@ export class TileCache {
     return this.map.get(key)?.bmp;
   }
 
-  /**
-   * Decode a JPEG tile. `delta` (grey levels) is the tile's exposure offset:
-   * it is baked into the bitmap once here rather than applied per frame, so
-   * drawing stays a single drawImage.
-   */
-  async put(key: string, data: Uint8Array, delta = 0) {
+  /** Decode a JPEG tile once; a tile that fails to decode is simply not cached. */
+  async put(key: string, data: Uint8Array) {
     if (this.map.has(key)) return;
     let bmp: ImageBitmap;
     try {
       const blob = new Blob([data as unknown as BlobPart], { type: "image/jpeg" });
       bmp = await createImageBitmap(blob);
-      if (Math.abs(delta) >= 0.2) bmp = await shift(bmp, delta);
     } catch {
       return;
     }
@@ -125,11 +88,6 @@ export class TileCache {
       hits: this.hits,
       misses: this.misses,
     };
-  }
-
-  resetStats() {
-    this.hits = 0;
-    this.misses = 0;
   }
 }
 

@@ -1,13 +1,42 @@
-﻿mod commands;
+mod commands;
 pub mod index;
 pub mod seam;
-pub mod shade;
 pub mod slide;
+mod store;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use tauri::{LogicalSize, Manager, Size};
 
 use commands::{AppState, Store};
-use tauri::Manager;
+
+/// Smallest window the layouts are made for, in logical pixels - the same as
+/// minWidth / minHeight in tauri.conf.json.
+const MIN_WINDOW: (f64, f64) = (1024.0, 680.0);
+
+/// The window-state plugin saves and restores the window size in *physical*
+/// pixels. On a scaled display that can come back smaller than the layout's
+/// minimum (a saved 1440x900 returns as 960x600 logical pixels on a 150%
+/// screen), where several panels no longer fit.  State the minimum in logical
+/// pixels and grow the window up to it - but never beyond the monitor.
+fn enforce_minimum_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let scale = window.scale_factor()?;
+    window.set_min_size(Some(LogicalSize::new(MIN_WINDOW.0, MIN_WINDOW.1)))?;
+    let logical = window.inner_size()?.to_logical::<f64>(scale);
+    if logical.width >= MIN_WINDOW.0 && logical.height >= MIN_WINDOW.1 {
+        return Ok(());
+    }
+    let mut target = LogicalSize::new(
+        logical.width.max(MIN_WINDOW.0),
+        logical.height.max(MIN_WINDOW.1),
+    );
+    if let Some(monitor) = window.current_monitor()? {
+        let m = monitor.size().to_logical::<f64>(scale);
+        target.width = target.width.min(m.width);
+        target.height = target.height.min(m.height);
+    }
+    window.set_size(Size::Logical(target))
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -27,8 +56,18 @@ pub fn run() {
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(AppState {
+        .manage(Arc::new(AppState {
             store: Mutex::new(Store::default()),
+        }))
+        // By the time this runs the windows from tauri.conf.json exist and the
+        // plugin above has restored their state, so the size is final here.
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                if let Err(e) = enforce_minimum_window(&window) {
+                    eprintln!("could not enforce the minimum window size: {e}");
+                }
+            }
+            Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_slides,
@@ -42,14 +81,13 @@ pub fn run() {
             commands::save_annotations,
             commands::load_settings,
             commands::save_settings,
+            commands::load_views,
+            commands::save_views,
             commands::seam_config,
             commands::seam_save_config,
             commands::seam_detect,
-            commands::seam_probe,
             commands::seam_measure,
-            commands::shade_calibrate,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
-

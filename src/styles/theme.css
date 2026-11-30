@@ -17,9 +17,11 @@
   --border-strong: rgba(24, 24, 27, 0.2);
   --text-primary: #1b1b1e;
   --text-secondary: #5c5c63;
-  --text-tertiary: #8f8f98;
-  --accent: #a8861b; /* 金（浅色下加深保证对比） */
-  --accent-hover: #8f7114;
+  /* tertiary text still has to read: 4.8:1 on white (WCAG AA needs 4.5:1) */
+  --text-tertiary: #71717a;
+  /* gold, darkened for light surfaces so text in this colour reaches 4.6:1 on white */
+  --accent: #8f7214;
+  --accent-hover: #7d6310;
   --accent-dim: rgba(168, 134, 27, 0.12);
   --accent-contrast: #ffffff; /* 叠在accent上的文字 */
   --danger: #c93b3a;
@@ -29,7 +31,13 @@
   --statusbar-h: 26px;
 
   /* viewer canvas */
-  --viewer-bg: #e9e9e5; /* 画布空白区 */
+  /*
+   * The void is where no tile exists: beside the scanned area, and tiles that
+   * have not arrived yet. It matches the slide's own background so the slide
+   * does not end at a hard grey edge; tiles still loading use the darker
+   * --viewer-missing so they stay recognisable.
+   */
+  --viewer-bg: #ffffff;
   --viewer-missing: #dededa; /* 缺片占位 */
   --viewer-label-bg: rgba(255, 255, 255, 0.92);
   --viewer-label-border: rgba(24, 24, 27, 0.16);
@@ -52,7 +60,8 @@
   --border-strong: rgba(255, 255, 255, 0.16);
   --text-primary: #ededef;
   --text-secondary: #9a9aa0;
-  --text-tertiary: #6b6b72;
+  /* 5:1 on the dark panel colour (WCAG AA needs 4.5:1) */
+  --text-tertiary: #85858e;
   --accent: #c9a227;
   --accent-hover: #dcb43a;
   --accent-dim: rgba(201, 162, 39, 0.14);
@@ -320,15 +329,4 @@
 .shadow-md,
 .shadow-lg {
   box-shadow: none !important;
-}
-
-.slide-row {
-  transition: background 120ms ease-out, border-color 120ms ease-out;
-}
-.slide-row:hover {
-  background: var(--bg-hover);
-}
-.slide-row.active {
-  background: var(--accent-dim);
-  border-color: color-mix(in srgb, var(--accent) 38%, transparent);
 }

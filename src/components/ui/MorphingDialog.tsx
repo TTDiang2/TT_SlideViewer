@@ -17,6 +17,11 @@ export interface MorphingDialogProps {
   /** Hide the header close button (footer actions still close). */
   hideClose?: boolean;
   children: React.ReactNode;
+  /**
+   * Actions, rendered in a strip of their own below the scrollable body so
+   * they can never be pushed out of view by long content.
+   */
+  footer?: React.ReactNode;
   /** Max width class, e.g. max-w-lg / max-w-xl. */
   widthClass?: string;
   className?: string;
@@ -27,6 +32,9 @@ export interface MorphingDialogProps {
  * MorphingDialog — easyui's spring dialog, adapted to a controlled API and
  * the app theme tokens. Surfaces scale up with a soft spring and settle;
  * content fades in staged (title → body) for a natural reveal.
+ *
+ * The surface never grows beyond the viewport: header and footer stay put
+ * and only the body scrolls.
  */
 export const MorphingDialog: React.FC<MorphingDialogProps> = ({
   open,
@@ -36,6 +44,7 @@ export const MorphingDialog: React.FC<MorphingDialogProps> = ({
   icon,
   hideClose,
   children,
+  footer,
   widthClass = 'max-w-lg',
   className,
   bodyClassName,
@@ -64,20 +73,20 @@ export const MorphingDialog: React.FC<MorphingDialogProps> = ({
             style={{ backdropFilter: 'blur(6px)' }}
           />
 
-          {/* Expanded morphing surface */}
+          {/* Expanded morphing surface (p-6 above leaves 3rem of margin) */}
           <motion.div
             initial={{ opacity: 0, scale: 0.96, y: 10 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.97, y: 6 }}
             transition={motionTransitions.springMorph}
             className={cn(
-              'relative w-full overflow-hidden rounded-2xl border border-border bg-surface-raised shadow-float z-10',
+              'relative z-10 flex max-h-[calc(100vh-3rem)] w-full flex-col overflow-hidden rounded-2xl border border-border bg-surface-raised shadow-float',
               widthClass,
               className,
             )}
           >
             {/* Header */}
-            <div className="flex items-start gap-2.5 border-b border-border px-5 py-4">
+            <div className="flex shrink-0 items-start gap-2.5 border-b border-border px-5 py-4">
               {icon && (
                 <div className="mt-0.5 text-primary shrink-0">{icon}</div>
               )}
@@ -107,10 +116,16 @@ export const MorphingDialog: React.FC<MorphingDialogProps> = ({
               initial={{ opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
               transition={motionTransitions.easeSoft}
-              className={cn('px-5 py-4', bodyClassName)}
+              className={cn('min-h-0 overflow-y-auto px-5 py-4', bodyClassName)}
             >
               {children}
             </motion.div>
+
+            {footer && (
+              <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border px-5 py-3">
+                {footer}
+              </div>
+            )}
           </motion.div>
         </div>
       )}

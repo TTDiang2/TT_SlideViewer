@@ -3,11 +3,15 @@ import {
   ChevronsLeft,
   ChevronsRight,
   FolderOpen,
+  Keyboard,
   Loader2,
+  PanelLeftClose,
+  PanelLeftOpen,
   RefreshCw,
-  SlidersHorizontal,
+  Settings,
+  TriangleAlert,
 } from "lucide-react";
-import { slideThumb, type SlideMeta } from "@/lib/ipc";
+import { slideThumb, type SlideMeta, type SkippedSlide } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { SpringSelect } from "@/components/ui/SpringSelect";
 import { AnimatedTabs } from "@/components/ui/AnimatedTabs";
@@ -19,12 +23,17 @@ import { DirectionalTooltip } from "@/components/ui/DirectionalTooltip";
 
 interface Props {
   slides: SlideMeta[];
+  /** folders under the data root that look like slides but could not be opened */
+  skipped: SkippedSlide[];
   activeId: string | null;
   root: string;
   loading: boolean;
+  /** true once the data root has been scanned at least once */
+  loaded: boolean;
   onSelect: (id: string) => void;
   onPickRoot: () => void;
   onOpenSettings: () => void;
+  onOpenHelp: () => void;
   onReload: () => void;
 }
 
@@ -60,20 +69,32 @@ function Thumb({ id }: { id: string }) {
   );
 }
 
+/** Why the list is empty; `undefined` when it simply has not been read yet. */
+function emptyMessage(root: string, loaded: boolean, filtered: boolean) {
+  if (!root) return "请先选择数据目录";
+  if (!loaded) return undefined;
+  if (filtered) return "没有匹配的切片";
+  return "该目录下没有找到可用的切片（每个病例文件夹需要包含 Index.dat）";
+}
+
 export function SlideList({
   slides,
+  skipped,
   activeId,
   root,
   loading,
+  loaded,
   onSelect,
   onPickRoot,
   onOpenSettings,
+  onOpenHelp,
   onReload,
 }: Props) {
   const [q, setQ] = useState("");
   const [site, setSite] = useState("all");
   const [tooth, setTooth] = useState("all");
   const [collapsed, setCollapsed] = useState(false);
+  const [showSkipped, setShowSkipped] = useState(false);
 
   const sites = useMemo(() => {
     const s = new Set<string>();
@@ -86,12 +107,26 @@ export function SlideList({
     return [...s].sort();
   }, [slides]);
 
+  const filtered = site !== "all" || tooth !== "all" || q !== "";
   const shown = slides.filter((s) => {
     if (site !== "all" && s.site !== site) return false;
     if (tooth !== "all" && s.tooth !== tooth) return false;
     if (q && !s.name.toLowerCase().includes(q.toLowerCase())) return false;
     return true;
   });
+
+  const iconBtn =
+    "flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border border-border text-tertiary transition-colors hover:bg-surface-hover hover:text-foreground focus-ring";
+  const empty = emptyMessage(root, loaded, filtered);
+
+  {/* the collapsed rail and the footer each need one; sizes match their neighbours */}
+  const help = (side: "right" | "top") => (
+    <DirectionalTooltip content="快捷键 (F1)" side={side} delayDuration={260}>
+      <button type="button" aria-label="快捷键" onClick={onOpenHelp} className={iconBtn}>
+        <Keyboard size={13} strokeWidth={1.5} />
+      </button>
+    </DirectionalTooltip>
+  );
 
   return (
     <aside
@@ -112,16 +147,20 @@ export function SlideList({
         )}
       >
         <DirectionalTooltip content="展开切片库" side="right" delayDuration={260}>
-          <button
-            type="button"
-            aria-label="展开切片库"
-            onClick={() => setCollapsed(false)}
-            className="flex h-7 w-7 items-center justify-center rounded-md border border-border text-tertiary transition-colors hover:bg-surface-hover hover:text-foreground focus-ring"
-          >
+          <button type="button" aria-label="展开切片库" onClick={() => setCollapsed(false)} className={iconBtn}>
             <ChevronsRight size={14} strokeWidth={1.5} />
           </button>
         </DirectionalTooltip>
         <span className="text-[10px] tabnum text-tertiary">{slides.length}</span>
+        {/* the footer buttons live in the expanded panel, so the rail carries its own */}
+        <div className="mt-auto flex flex-col items-center gap-2">
+          {help("right")}
+          <DirectionalTooltip content="设置" side="right" delayDuration={260}>
+            <button type="button" aria-label="设置" onClick={onOpenSettings} className={iconBtn}>
+              <Settings size={13} strokeWidth={1.5} />
+            </button>
+          </DirectionalTooltip>
+        </div>
       </div>
 
       <div
@@ -131,47 +170,43 @@ export function SlideList({
           collapsed ? "pointer-events-none opacity-0" : "opacity-100",
         )}
       >
-          <button
-            type="button"
-            onClick={() => setCollapsed(true)}
-            title="收起切片库"
-            className="group flex items-center gap-2 px-3 pb-2 pt-3 text-left focus-ring"
-          >
-            <div className="flex h-6 w-6 items-center justify-center rounded border border-border text-tertiary transition-colors group-hover:text-foreground">
-              <SlidersHorizontal size={13} strokeWidth={1.5} />
-            </div>
-            <div className="text-[11px] font-medium uppercase tracking-[0.12em] text-tertiary transition-colors group-hover:text-foreground">
-              切片库
-            </div>
-            <span className="ml-auto text-[11px] tabnum text-tertiary">
-              {shown.length}/{slides.length}
-            </span>
-            <ChevronsLeft
-              size={13}
-              strokeWidth={1.5}
-              className="text-tertiary opacity-0 transition-opacity group-hover:opacity-100"
-            />
-          </button>
+        <button
+          type="button"
+          onClick={() => setCollapsed(true)}
+          title="收起切片库"
+          aria-label="收起切片库"
+          className="group flex items-center gap-2 px-3 pb-2 pt-3 text-left focus-ring"
+        >
+          <div className="flex h-6 w-6 items-center justify-center rounded border border-border text-tertiary transition-colors group-hover:text-foreground">
+            <PanelLeftClose size={13} strokeWidth={1.5} />
+          </div>
+          <div className="text-[11px] font-medium uppercase tracking-[0.12em] text-tertiary transition-colors group-hover:text-foreground">
+            切片库
+          </div>
+          <span className="ml-auto text-[11px] tabnum text-tertiary">
+            {shown.length}/{slides.length}
+          </span>
+        </button>
 
-      <div className="px-3">
-        <CompactSearchBar value={q} onChange={setQ} placeholder="搜索病例 / 编号" />
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          <AnimatedTabs
-            className="min-w-0 flex-1 basis-[150px]"
-            tabsContainerClassName="w-full self-stretch bg-background"
-            tabs={[
-              { id: "all", label: "全部" },
-              ...sites.map((s) => ({ id: s, label: s })),
-            ]}
-            activeTab={site}
-            onChange={setSite}
-            renderContent={false}
-            layoutId="site-tab-indicator"
-          />
+        <div className="px-3">
+          <CompactSearchBar value={q} onChange={setQ} placeholder="搜索病例号 / 牙位" />
+          {/* The site tabs and the tooth filter each get a row of their own:
+              side by side they did not fit the fixed sidebar width. */}
+          <div className="mt-2">
+            <AnimatedTabs
+              className="min-w-0"
+              tabsContainerClassName="w-full self-stretch bg-background overflow-x-auto"
+              tabs={[{ id: "all", label: "全部" }, ...sites.map((s) => ({ id: s, label: s }))]}
+              activeTab={site}
+              onChange={setSite}
+              renderContent={false}
+              layoutId="site-tab-indicator"
+            />
+          </div>
           {teeth.length > 1 && (
-            <div className="w-[86px] shrink-0">
+            <div className="mt-2">
               <SpringSelect
-                options={[{ value: "all", label: "编号" }, ...teeth.map((t) => ({ value: t, label: t }))]}
+                options={[{ value: "all", label: "全部牙位" }, ...teeth.map((t) => ({ value: t, label: t }))]}
                 value={tooth}
                 onChange={setTooth}
                 label=""
@@ -179,97 +214,131 @@ export function SlideList({
             </div>
           )}
         </div>
-      </div>
 
-      <div className="mt-2 min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-2">
-        {loading &&
-          Array.from({ length: 6 }).map((_, i) => (
-            <div key={i} className="mb-1 flex gap-2 rounded-lg p-2">
-              <Skeleton className="h-10 w-14 rounded-md" />
-              <div className="flex-1 space-y-1.5 py-0.5">
-                <Skeleton className="h-3 w-4/5 rounded" />
-                <Skeleton className="h-2.5 w-3/5 rounded" />
+        <div className="mt-2 min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-3">
+          {loading &&
+            !loaded &&
+            Array.from({ length: 6 }).map((_, i) => (
+              <div key={i} className="mb-1 flex gap-2 rounded-lg p-2">
+                <Skeleton className="h-10 w-14 rounded-md" />
+                <div className="flex-1 space-y-1.5 py-0.5">
+                  <Skeleton className="h-3 w-4/5 rounded" />
+                  <Skeleton className="h-2.5 w-3/5 rounded" />
+                </div>
               </div>
-            </div>
+            ))}
+          {!loading && shown.length === 0 && empty && (
+            <div className="px-3 py-8 text-center text-xs leading-relaxed text-tertiary">{empty}</div>
+          )}
+          {shown.map((s) => (
+            <button
+              key={s.id}
+              onClick={() => onSelect(s.id)}
+              className={cn(
+                "slide-row mb-1 flex w-full items-center gap-2.5 rounded-lg border border-transparent p-2 text-left",
+                activeId === s.id && "active",
+              )}
+            >
+              <Thumb id={s.id} />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <span className="truncate text-xs font-medium text-foreground">
+                    {s.case_no}
+                    {s.tooth ? ` · ${s.tooth}` : ""}
+                  </span>
+                  {s.site && (
+                    <Badge tone="neutral" className="h-5 shrink-0 px-2 text-[10px]">
+                      {s.site}
+                    </Badge>
+                  )}
+                </div>
+                <div className="mt-0.5 truncate text-[11px] tabnum text-tertiary">
+                  {s.levels} 级 · {s.tiles.toLocaleString()} 块 · {s.size_mb} MB
+                </div>
+              </div>
+            </button>
           ))}
-        {!loading && shown.length === 0 && (
-          <div className="px-3 py-8 text-center text-xs leading-relaxed text-tertiary">
-            没有匹配的切片
+        </div>
+
+        {skipped.length > 0 && (
+          <div className="mx-2 mb-1 shrink-0 rounded-lg border border-[color-mix(in_srgb,var(--accent)_45%,transparent)] bg-accent-dim px-2 py-1.5 text-[11px] leading-relaxed">
+            <button
+              type="button"
+              onClick={() => setShowSkipped((v) => !v)}
+              className="flex w-full cursor-pointer items-start gap-1.5 text-left text-foreground"
+              title={showSkipped ? "收起" : "查看是哪些文件夹"}
+            >
+              <TriangleAlert size={13} strokeWidth={1.6} className="mt-0.5 shrink-0 text-primary" />
+              <span className="flex-1">
+                {skipped.length} 个文件夹无法识别为切片，已跳过
+                <span className="ml-1 text-tertiary">{showSkipped ? "收起" : "查看"}</span>
+              </span>
+            </button>
+            {showSkipped && (
+              <ul className="mt-1.5 max-h-28 space-y-1 overflow-y-auto border-t border-border pt-1.5">
+                {skipped.map((s) => (
+                  <li key={s.name} className="truncate">
+                    <span className="font-medium">{s.name}</span>
+                    <span className="text-tertiary"> — {s.reason}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
-        {shown.map((s) => (
-          <button
-            key={s.id}
-            onClick={() => onSelect(s.id)}
-            className={cn(
-              "slide-row mb-1 flex w-full items-center gap-2.5 rounded-lg border border-transparent p-2 text-left",
-              activeId === s.id && "active",
-            )}
-          >
-            <Thumb id={s.id} />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5">
-                <span className="truncate text-xs font-medium text-foreground">
-                  {s.case_no}
-                  {s.tooth ? ` · ${s.tooth}` : ""}
-                </span>
-                {s.site && (
-                  <Badge tone="neutral" className="h-5 shrink-0 px-2 text-[10px]">
-                    {s.site}
-                  </Badge>
-                )}
-              </div>
-              <div className="mt-0.5 truncate text-[11px] tabnum text-tertiary">
-                {s.levels} 级 · {s.tiles.toLocaleString()} 块 · {s.size_mb} MB
-              </div>
-            </div>
-          </button>
-        ))}
-      </div>
 
-      <div className="shrink-0 border-t border-border p-2">
-        <div className="truncate px-1 pb-1 text-[10px] text-tertiary" title={root}>
-          {root || "未选择数据目录"}
-        </div>
-        <div className="flex gap-1">
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-7 flex-1 text-[11px]"
-            leftIcon={<FolderOpen size={13} strokeWidth={1.5} />}
-            onClick={onPickRoot}
-          >
-            更换目录
-          </Button>
-          <DirectionalTooltip content="重新扫描数据目录" side="top" delayDuration={260}>
+        <div className="shrink-0 border-t border-border p-2">
+          <div className="truncate px-1 pb-1 text-[10px] text-tertiary" title={root}>
+            {root || "未选择数据目录"}
+          </div>
+          <div className="flex gap-1">
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 flex-1 text-[11px]"
+              leftIcon={root ? <PanelLeftOpen size={13} strokeWidth={1.5} /> : <FolderOpen size={13} strokeWidth={1.5} />}
+              onClick={onPickRoot}
+            >
+              {root ? "更换目录" : "选择目录"}
+            </Button>
+            <DirectionalTooltip content="重新扫描数据目录" side="top" delayDuration={260}>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 w-8 px-0"
+                aria-label="重新扫描"
+                disabled={loading || !root}
+                onClick={onReload}
+              >
+                {loading ? (
+                  <Loader2 size={13} strokeWidth={1.5} className="animate-spin" />
+                ) : (
+                  <RefreshCw size={13} strokeWidth={1.5} />
+                )}
+              </Button>
+            </DirectionalTooltip>
             <Button
               variant="outline"
               size="sm"
               className="h-7 w-8 px-0"
-              aria-label="重新扫描"
-              disabled={loading}
-              onClick={onReload}
+              aria-label="快捷键"
+              onClick={onOpenHelp}
             >
-              {loading ? (
-                <Loader2 size={13} strokeWidth={1.5} className="animate-spin" />
-              ) : (
-                <RefreshCw size={13} strokeWidth={1.5} />
-              )}
+              <Keyboard size={13} strokeWidth={1.5} />
             </Button>
-          </DirectionalTooltip>
-          <DirectionalTooltip content="设置" side="top" delayDuration={260}>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7 w-8 px-0"
-              aria-label="设置"
-              onClick={onOpenSettings}
-            >
-              <SlidersHorizontal size={13} strokeWidth={1.5} />
-            </Button>
-          </DirectionalTooltip>
+            <DirectionalTooltip content="设置" side="top" delayDuration={260}>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 w-8 px-0"
+                aria-label="设置"
+                onClick={onOpenSettings}
+              >
+                <Settings size={13} strokeWidth={1.5} />
+              </Button>
+            </DirectionalTooltip>
+          </div>
         </div>
-      </div>
       </div>
     </aside>
   );

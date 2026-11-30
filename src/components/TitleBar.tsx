@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AnimatePresence, motion } from "framer-motion";
-import { Minus, Moon, Square, Copy, Sun, X } from "lucide-react";
+import { Keyboard, Minus, Moon, Square, Copy, Sun, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { motionTransitions } from "@/lib/motion-tokens";
 import type { ResolvedTheme } from "@/lib/theme";
@@ -12,9 +12,16 @@ interface Props {
   maximized: boolean;
   theme: ResolvedTheme;
   onToggleTheme: () => void;
+  onOpenHelp: () => void;
 }
 
-export function TitleBar({ title, subtitle, maximized, theme, onToggleTheme }: Props) {
+const WINDOW_BUTTON_LABELS: Record<string, string> = {
+  minimize: "最小化",
+  maximize: "最大化或还原",
+  close: "关闭窗口",
+};
+
+export function TitleBar({ title, subtitle, maximized, theme, onToggleTheme, onOpenHelp }: Props) {
   const win = getCurrentWindow();
   const [hover, setHover] = useState<string | null>(null);
 
@@ -27,8 +34,8 @@ export function TitleBar({ title, subtitle, maximized, theme, onToggleTheme }: P
     <button
       key={id}
       className={cn(
-        "flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground",
-        "transition-colors duration-[120ms] cursor-pointer",
+        "flex h-8 w-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground focus-ring",
+        "transition-colors duration-[120ms]",
         hover === id &&
           (danger
             ? "bg-danger text-white"
@@ -37,7 +44,7 @@ export function TitleBar({ title, subtitle, maximized, theme, onToggleTheme }: P
       onMouseEnter={() => setHover(id)}
       onMouseLeave={() => setHover(null)}
       onClick={onClick}
-      aria-label={id}
+      aria-label={WINDOW_BUTTON_LABELS[id] ?? id}
     >
       {icon}
     </button>
@@ -75,11 +82,26 @@ export function TitleBar({ title, subtitle, maximized, theme, onToggleTheme }: P
       </div>
       <div className="ml-auto flex items-center gap-0.5">
         <button
+          onClick={onOpenHelp}
+          aria-label="快捷键 (F1)"
+          title="快捷键 (F1)"
+          className={cn(
+            "mr-1 flex h-8 w-8 cursor-pointer items-center justify-center rounded-md focus-ring",
+            "text-muted-foreground transition-colors duration-[120ms]",
+            "hover:bg-surface-hover hover:text-foreground",
+            hover === "help" && "bg-surface-hover text-foreground",
+          )}
+          onMouseEnter={() => setHover("help")}
+          onMouseLeave={() => setHover(null)}
+        >
+          <Keyboard size={15} strokeWidth={1.5} />
+        </button>
+        <button
           onClick={onToggleTheme}
           aria-label="切换浅色 / 深色主题"
           title="切换浅色 / 深色主题"
           className={cn(
-            "mr-1 flex h-8 w-8 cursor-pointer items-center justify-center rounded-md",
+            "mr-1 flex h-8 w-8 cursor-pointer items-center justify-center rounded-md focus-ring",
             "text-muted-foreground transition-colors duration-[120ms]",
             "hover:bg-surface-hover hover:text-foreground",
             hover === "theme" && "bg-surface-hover text-foreground",

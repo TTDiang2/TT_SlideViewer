@@ -1,9 +1,15 @@
 /** Geometry helpers for the level pyramid. */
-
 import type { SeamMap } from "./seam";
 
-export const TILE_W = 303;
-export const TILE_H = 253;
+/**
+ * Tile size and index grid of the scan this app was developed against.  They
+ * are only a fallback: `slide_info` reports the values each slide declares in
+ * Slidedat.ini, and the renderer must use those.
+ */
+export const DEFAULT_TILE_W = 303;
+export const DEFAULT_TILE_H = 253;
+export const DEFAULT_GRID_W = 296;
+export const DEFAULT_GRID_H = 792;
 
 export interface Viewport {
   /** screen pixels per layer-0 pixel */
@@ -29,7 +35,6 @@ export interface Rect {
 export const clamp = (v: number, lo: number, hi: number) =>
   v < lo ? lo : v > hi ? hi : v;
 
-/** Pick the pyramid level whose downsample is closest to the requested one. */
 /**
  * Finest level that still has at least one sample per screen pixel.
  *
@@ -40,6 +45,7 @@ export const clamp = (v: number, lo: number, hi: number) =>
  * visibly softer than the L0 data the scanner actually stored.
  */
 export function pickLevel(levels: number[], scale: number, bias = 0): number {
+  const top = levels.length ? Math.max(...levels) : 0;
   // `bias` > 0 asks for a finer level than strictly needed: more samples per
   // screen pixel (sharper, 4x the data).  8 means "as fine as it gets".
   const std = Math.floor(-Math.log2(Math.max(scale, 1e-9)) + 1e-6);
@@ -47,10 +53,9 @@ export function pickLevel(levels: number[], scale: number, bias = 0): number {
   // quarter of a screen pixel and the tile count explodes (the whole slide at
   // fit would be ~200k tiles).
   const floorK = Math.ceil(Math.log2((bias >= 8 ? 0.125 : 0.25) / Math.max(scale, 1e-12)));
-  const want = clamp(Math.max(Math.min(std, 8) - bias, floorK, 0), 0, 8);
-  const avail = levels.length ? levels : [0];
-  let best = avail[0];
-  for (const l of avail) if (l <= want) best = l;
+  const want = clamp(Math.max(Math.min(std, top) - bias, floorK, 0), 0, top);
+  let best = levels[0] ?? 0;
+  for (const l of levels) if (l <= want) best = l;
   return best;
 }
 
@@ -76,6 +81,25 @@ export function layer0ToScreen(vp: Viewport, x: number, y: number) {
     return { x: c.x * k + vp.tx, y: c.y * k + vp.ty };
   }
   return { x: x * vp.scale + vp.tx, y: y * vp.scale + vp.ty };
+}
+
+/**
+ * Length of the segment between two layer-0 points, in layer-0 pixels, as it
+ * is displayed.
+ *
+ * Where the stitch table removes a repeated band, the nominal coordinates on
+ * either side of it are `u` apart while the tissue is contiguous.  A length
+ * taken from nominal coordinates therefore comes out `u` too long - about
+ * 35 um - for every photo boundary the segment crosses.
+ */
+export function layer0Distance(vp: Viewport, a: { x: number; y: number }, b: { x: number; y: number }): number {
+  const seam = vp.seam;
+  if (seam && seam.active) {
+    const p = seam.toCorrected(a.x, a.y);
+    const q = seam.toCorrected(b.x, b.y);
+    return Math.hypot(q.x - p.x, q.y - p.y) * seam.step;
+  }
+  return Math.hypot(b.x - a.x, b.y - a.y);
 }
 
 /** Zoom around a screen anchor, keeping the layer-0 point under it fixed. */

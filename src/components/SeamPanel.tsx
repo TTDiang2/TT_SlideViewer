@@ -1,5 +1,15 @@
 import { useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, Crosshair, Loader2, Scissors, Undo2, Wand2, X } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Crosshair,
+  Loader2,
+  Redo2,
+  Scissors,
+  Undo2,
+  Wand2,
+  X,
+} from "lucide-react";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { PressButton } from "@/components/ui/PressButton";
@@ -24,16 +34,19 @@ interface Props {
   busy: boolean;
   /** re-measure the current slide */
   onDetect: () => void;
+  /** stop correcting the current slide (until it is measured again) */
   onClear: () => void;
   onDrop: (axis: "row" | "col", index: number) => void;
-  onAdopt: (axis: "row" | "col", index: number, u: number) => void;
   onApplyAll: () => void;
   allProgress: string | null;
   slideCount: number;
   picking: boolean;
   onTogglePick: () => void;
+  /** app-wide undo / redo (annotations and stitch changes share one history) */
   canUndo: boolean;
   onUndo: () => void;
+  canRedo: boolean;
+  onRedo: () => void;
 }
 
 /**
@@ -47,7 +60,7 @@ interface Props {
 export function SeamPanel(props: Props) {
   const {
     open, onClose, enabled, onToggle, level, mpp, measuredLevel, table, analyzing, busy, onDetect,
-    onClear, onDrop, onApplyAll, allProgress, slideCount, picking, onTogglePick, canUndo, onUndo,
+    onClear, onDrop, onApplyAll, allProgress, slideCount, picking, onTogglePick, canUndo, onUndo, canRedo, onRedo,
   } = props;
   const [expanded, setExpanded] = useState(false);
 
@@ -61,6 +74,7 @@ export function SeamPanel(props: Props) {
   );
   const total = rows.length + cols.length;
   const divisions = table?.divisions ?? 0;
+  const cleared = !!table?.cleared;
   const manual = useMemo(
     () => new Set([...(table?.manual_rows0 ?? []), ...(table?.manual_cols0 ?? [])]),
     [table],
@@ -75,7 +89,7 @@ export function SeamPanel(props: Props) {
     >
       <span className="w-6 shrink-0 text-tertiary">{axis === "row" ? "行" : "列"}</span>
       <span className="tabnum w-9 shrink-0 font-medium">{k}</span>
-      <span className="tabnum text-muted-foreground">
+      <span className="tabnum whitespace-nowrap text-muted-foreground">
         收 {v} px
         {mpp > 0 && <span className="text-tertiary"> · {formatUm(v * mpp)}</span>}
       </span>
@@ -96,7 +110,9 @@ export function SeamPanel(props: Props) {
   );
 
   return (
-    <div className="absolute right-3 top-14 z-30 w-[312px] overflow-hidden rounded-xl border border-border bg-surface-raised shadow-[0_18px_50px_-12px_rgba(0,0,0,.45)] backdrop-blur-[14px]">
+    // Bounded to the viewer area and scrolling as a whole: expanded details
+    // used to push the actions at the bottom out of the window.
+    <div className="absolute right-3 top-14 z-30 max-h-[calc(100%-4.5rem)] w-[312px] overflow-y-auto rounded-xl border border-border bg-surface-raised shadow-[0_18px_50px_-12px_rgba(0,0,0,.45)] backdrop-blur-[14px]">
       <div className="flex items-center gap-2 border-b border-border px-3 py-2">
         <Scissors size={14} strokeWidth={1.6} className="text-primary" />
         <div className="text-[12.5px] font-medium">接缝校正</div>
@@ -104,7 +120,12 @@ export function SeamPanel(props: Props) {
           看 L{level}
         </Badge>
         <div className="flex-1" />
-        <PressButton variant="ghost" aria-label="关闭" onClick={onClose} className="h-6 w-6 rounded-md p-0">
+        <PressButton
+          variant="ghost"
+          aria-label="关闭接缝面板"
+          onClick={onClose}
+          className="h-6 w-6 rounded-md p-0"
+        >
           <X size={13} strokeWidth={1.8} />
         </PressButton>
       </div>
@@ -117,11 +138,15 @@ export function SeamPanel(props: Props) {
           description="关闭后按原始瓦片网格拼接（跨接缝的测量会偏大）"
         />
 
-        {/* current state, one line */}
+        {/* current state, one block */}
         <div className="mt-2 rounded-lg border border-border/70 bg-surface-hover/40 px-2 py-1.5">
           {analyzing || busy ? (
             <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
               <Loader2 size={11} className="animate-spin" /> 正在测量照片边界…
+            </span>
+          ) : cleared ? (
+            <span className="text-[11px] text-muted-foreground">
+              已清除：这张切片不做校正。点「重新分析」可以恢复。
             </span>
           ) : total > 0 ? (
             <>
@@ -153,7 +178,7 @@ export function SeamPanel(props: Props) {
             <button
               type="button"
               onClick={() => setExpanded((v) => !v)}
-              className="mt-2 flex w-full items-center gap-1 text-[10.5px] text-muted-foreground hover:text-foreground"
+              className="mt-2 flex w-full cursor-pointer items-center gap-1 text-[10.5px] text-muted-foreground hover:text-foreground"
             >
               {expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
               {expanded ? "收起明细" : "查看明细"}
@@ -182,15 +207,31 @@ export function SeamPanel(props: Props) {
             <Crosshair size={12} className="mr-1 inline" />
             {picking ? "点一条接缝…" : "手动标接缝"}
           </PressButton>
-          {canUndo && (
-            <PressButton
-              variant="ghost"
-              onClick={onUndo}
-              className="h-7 rounded-md px-2 text-[11px] text-muted-foreground"
-            >
-              <Undo2 size={12} className="mr-1 inline" />
-              撤销
-            </PressButton>
+          {(canUndo || canRedo) && (
+            <>
+              {canUndo && (
+                <PressButton
+                  variant="ghost"
+                  onClick={onUndo}
+                  title="撤销上一步 (Ctrl+Z)"
+                  className="h-7 rounded-md px-2 text-[11px] text-muted-foreground"
+                >
+                  <Undo2 size={12} className="mr-1 inline" />
+                  撤销
+                </PressButton>
+              )}
+              {canRedo && (
+                <PressButton
+                  variant="ghost"
+                  onClick={onRedo}
+                  title="重做 (Ctrl+Shift+Z)"
+                  className="h-7 rounded-md px-2 text-[11px] text-muted-foreground"
+                >
+                  <Redo2 size={12} className="mr-1 inline" />
+                  重做
+                </PressButton>
+              )}
+            </>
           )}
         </div>
 
@@ -218,6 +259,7 @@ export function SeamPanel(props: Props) {
               <PressButton
                 variant="ghost"
                 onClick={onClear}
+                title="不再校正这张切片（可用「重新分析」或 Ctrl+Z 恢复）"
                 className="h-6 rounded-md px-1.5 text-[10.5px] text-muted-foreground"
               >
                 清除

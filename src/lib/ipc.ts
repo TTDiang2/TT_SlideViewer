@@ -34,6 +34,14 @@ export interface SlideInfo {
   bbox: [number, number, number, number];
   levels: LevelInfo[];
   size_mb: number;
+  /**
+   * Tile size and index grid of this scan, read from Slidedat.ini. Absent when
+   * the backend does not report them; callers fall back to the defaults.
+   */
+  tile_w?: number;
+  tile_h?: number;
+  grid_w?: number;
+  grid_h?: number;
 }
 
 export interface TileBytes {
@@ -42,7 +50,26 @@ export interface TileBytes {
   data: Uint8Array;
 }
 
-export const listSlides = (root: string) => invoke<SlideMeta[]>("list_slides", { root });
+/** A folder under the data root that looks like a slide but could not be opened. */
+export interface SkippedSlide {
+  name: string;
+  reason: string;
+}
+
+export interface ListSlidesResult {
+  slides: SlideMeta[];
+  skipped: SkippedSlide[];
+}
+
+/**
+ * A stored file was unreadable. It has been moved aside to `recovered_from`
+ * (never overwritten) and the app started from defaults.
+ */
+export interface Recovered {
+  recovered_from: string | null;
+}
+
+export const listSlides = (root: string) => invoke<ListSlidesResult>("list_slides", { root });
 
 export const warmSlides = (ids: string[]) => invoke<void>("warm_slides", { ids });
 
@@ -54,7 +81,9 @@ export const defaultRoot = () => invoke<string | null>("default_root");
 export const saveExport = (path: string, bytesB64: string) =>
   invoke<string>("save_export", { path, bytesB64 });
 
-export const loadAnnotations = () => invoke<string>("load_annotations");
+/* ------------------------------------------------------------- user data */
+
+export const loadAnnotations = () => invoke<Recovered & { json: string }>("load_annotations");
 
 export const saveAnnotations = (json: string) => invoke<void>("save_annotations", { json });
 
@@ -64,11 +93,15 @@ export interface Settings {
   default_zoom: string;
   /** light / dark / system (empty = system) */
   theme: string;
-  /** standard | high | ultra - how early the finest level is used */
+  /** standard | high | ultra - how early the finest pyramid level is used */
   quality: string;
+  /** show the bottom status bar */
+  show_status: boolean;
+  /** show tile-cache hit rate and size in the status bar */
+  show_cache: boolean;
 }
 
-export const loadSettings = () => invoke<Partial<Settings>>("load_settings");
+export const loadSettings = () => invoke<Recovered & { settings: Partial<Settings> }>("load_settings");
 
 export const saveSettings = (settings: Settings) => invoke<void>("save_settings", { settings });
 
@@ -78,14 +111,9 @@ export const saveSettings = (settings: Settings) => invoke<void>("save_settings"
 export interface SeamTableDto {
   rows0: Record<string, number>;
   cols0: Record<string, number>;
-  /** real but inconclusive evidence: listed, never applied automatically */
-  suspect_rows0?: Record<string, number>;
-  suspect_cols0?: Record<string, number>;
   /** keys the user added by hand */
   manual_rows0?: number[];
   manual_cols0?: number[];
-  checked_rows?: number;
-  checked_cols?: number;
   tested: number;
   hits: number;
   u_row: number;
@@ -93,7 +121,12 @@ export interface SeamTableDto {
   level: number;
   /** camera tiles per photo (CameraImageDivisionsPerSide); 0 = unknown */
   divisions?: number;
-  /** table layout version; 2 = every photo edge has a value */
+  /**
+   * The user cleared the correction for this slide: an explicit "do not
+   * correct", which also stops the automatic analysis from running again.
+   */
+  cleared?: boolean;
+  /** table layout version; 3 = every photo edge has a value */
   v?: number;
 }
 
@@ -110,36 +143,17 @@ export interface SeamProbeDto {
   verdict: "ok" | "weak" | "bad" | "none" | string;
 }
 
-export interface ShadeTableDto {
-  level: number;
-  w: number;
-  h: number;
-  off: number[];
-  tiles: number;
-  edges: number;
-  spread_before: number;
-  spread_after: number;
-}
-
 export interface SeamConfigDto {
   mode: string;
   /** slide id -> table */
   tables: Record<string, SeamTableDto>;
   /** config layout version; < 2 predates automatic seam correction */
   cfg_v?: number;
-  /** "off" | "auto" - per-tile exposure alignment */
-  shade_mode?: string;
-  /** slide id -> offsets, measured at layer 0 */
-  shade?: Record<string, ShadeTableDto>;
 }
 
-export const seamConfig = () => invoke<SeamConfigDto>("seam_config");
+export const seamConfig = () => invoke<Recovered & { config: SeamConfigDto }>("seam_config");
 
 export const saveSeamConfig = (config: SeamConfigDto) => invoke<void>("seam_save_config", { config });
-
-/** Solve the per-tile exposure bias (blocks ~10-20 s at layer 0). */
-export const shadeCalibrate = (id: string, level: number, seams: SeamTableDto | null) =>
-  invoke<ShadeTableDto>("shade_calibrate", { id, level, seams });
 
 /** Measure a single seam the user pointed at. */
 export const seamMeasure = (id: string, level: number, axis: "row" | "col", index: number, fallback: number) =>
@@ -148,6 +162,15 @@ export const seamMeasure = (id: string, level: number, axis: "row" | "col", inde
 /** Measure one level; blocks a few seconds on the Rust side. */
 export const seamDetect = (id: string, level: number) =>
   invoke<SeamTableDto>("seam_detect", { id, level });
+
+/* ---------------------------------------------------- last viewed position */
+
+/** `views.json`: slide id -> last viewed position. A cache; losing it is harmless. */
+export const loadViews = () => invoke<Recovered & { json: string }>("load_views");
+
+export const saveViews = (json: string) => invoke<void>("save_views", { json });
+
+/* ------------------------------------------------------------------ tiles */
 
 /** Raw batch frame: [u32 count] then [u32 x][u32 y][u32 len][bytes]... */
 export async function getTiles(

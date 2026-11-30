@@ -26,6 +26,10 @@ export interface VelocityToastProps {
   showProgress?: boolean;
   icon?: React.ReactNode;
   className?: string;
+  /** Extra classes for the positioning wrapper, e.g. to lift it off a toolbar. */
+  containerClassName?: string;
+  /** Let a long title or description wrap instead of being cut to one line. */
+  wrap?: boolean;
 }
 
 const positionClasses: Record<VelocityToastPosition, string> = {
@@ -74,6 +78,8 @@ export const VelocityToast: React.FC<VelocityToastProps> = ({
   showProgress = true,
   icon,
   className,
+  containerClassName,
+  wrap = false,
 }) => {
   const [isVisible, setIsVisible] = useState(open);
   const [isPaused, setIsPaused] = useState(false);
@@ -146,7 +152,8 @@ export const VelocityToast: React.FC<VelocityToastProps> = ({
     <div
       className={cn(
         'fixed z-50 pointer-events-none flex flex-col',
-        positionClasses[position]
+        positionClasses[position],
+        containerClassName
       )}
     >
       <AnimatePresence>
@@ -172,9 +179,9 @@ export const VelocityToast: React.FC<VelocityToastProps> = ({
               </div>
 
               <div className="flex-1 min-w-0 pr-1">
-                <p className="text-xs font-semibold text-[var(--text-primary)] truncate">{title}</p>
+                <p className={cn("text-xs font-semibold text-[var(--text-primary)]", wrap ? "break-all" : "truncate")}>{title}</p>
                 {description && (
-                  <p className="text-[11px] text-[var(--text-secondary)] truncate mt-0.5">{description}</p>
+                  <p className={cn("text-[11px] text-[var(--text-secondary)] mt-0.5", wrap ? "break-all" : "truncate")}>{description}</p>
                 )}
               </div>
 
