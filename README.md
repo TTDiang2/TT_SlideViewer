@@ -190,7 +190,7 @@ Pressing the key of the active tool returns to panning.
 - **The overlap width is measured, not read.** Where a seam sits comes from `Slidedat.ini`; how many pixels it repeats is estimated from pixel correlation. Strongly periodic textures can fool it (seen on a synthetic texture, not on real tissue). The vendor position table in `Data0015.dat` is not parsed. If tissue looks torn or doubled at a photo boundary, correct it by hand in the stitch panel or switch correction off for that slide.
 - **The installer is not code-signed** (SmartScreen warning).
 - **Installation was not tested on a clean machine** — the automatic WebView2 bootstrap, mixed-DPI multi-monitor setups and Windows 10 are untested.
-- **Memory is higher than the cache budget.** The "cache" figure in the status bar covers tile bitmaps only. In 10-minute browsing sessions the processes' working set levelled off at ~1.25–1.3 GB with the cache partly filled and at ~1.55–1.65 GB with the 400 MB budget full; the rest is WebView2 itself.
+- **Memory is higher than the cache budget.** The "cache" figure in the status bar is the size of the tile bitmaps themselves; measured, each cached MB costs about 3 MB of process memory. In 10-minute browsing sessions the processes' working set levelled off at ~1.25–1.3 GB with the cache partly filled and at ~1.5–1.65 GB with the 400 MB budget full, then stayed flat; the rest is WebView2 itself. On a machine short of RAM, lower the cache budget in Settings.
 - **Chinese UI only; Windows only.**
 - In dual-pane compare, annotations and measurements are made in the left pane only.
 - The screenshots were taken with 1.2.

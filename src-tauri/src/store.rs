@@ -15,6 +15,10 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(windows)]
+use std::thread;
+#[cfg(windows)]
+use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -50,7 +54,7 @@ pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> io::Result<Loade
         }),
         Err(_) => {
             let aside = quarantine_path(path, SystemTime::now());
-            fs::rename(path, &aside)?;
+            rename_patiently(path, &aside)?;
             Ok(Loaded {
                 value: T::default(),
                 recovered_from: Some(aside),
@@ -74,7 +78,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> io::Result<()> {
             let _ = fs::remove_file(&bak);
             let _ = fs::copy(path, &bak);
         }
-        fs::rename(&tmp, path)
+        rename_patiently(&tmp, path)
     }) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -99,6 +103,37 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+/// Rename `from` onto `to`, waiting briefly when something else still has
+/// the file open.
+///
+/// On Windows a virus scanner opens a file for a moment after it was
+/// written, and a rename in that moment fails with a sharing violation or
+/// "access denied". Those clear up by themselves, so they are retried for
+/// about a third of a second; any other error is returned at once.
+fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        // access denied, sharing violation, lock violation
+        const TRANSIENT: [i32; 3] = [5, 32, 33];
+        const WAITS: [u64; 5] = [10, 20, 40, 80, 160];
+        let mut next = 0;
+        loop {
+            match fs::rename(from, to) {
+                Err(e) if matches!(e.raw_os_error(), Some(raw) if TRANSIENT.contains(&raw)) => {
+                    if next == WAITS.len() {
+                        return Err(e);
+                    }
+                    thread::sleep(Duration::from_millis(WAITS[next]));
+                    next += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    fs::rename(from, to)
 }
 
 /// Create, write and flush; the file is closed before the result is returned.
@@ -154,34 +189,8 @@ mod tests {
     use super::*;
 
     use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    /// A private directory per test; removed when the test is done.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> TempDir {
-            let dir = std::env::temp_dir().join(format!(
-                "tt-slideviewer-test-{}-{}",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&dir).expect("create temp dir");
-            TempDir(dir)
-        }
-
-        fn path(&self, name: &str) -> PathBuf {
-            self.0.join(name)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::testutil::TempDir;
 
     #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
     struct Sample {
@@ -285,6 +294,40 @@ mod tests {
         assert!(write_atomic(&path, b"new", true).is_err());
         assert!(path.is_dir(), "the target was not replaced");
         assert!(!dir.path("target.tmp").exists(), "no temporary file is left behind");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_waits_for_a_file_that_something_else_still_has_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+
+        let dir = TempDir::new();
+        let from = dir.path("from");
+        let to = dir.path("to");
+        fs::write(&from, b"x").expect("write");
+
+        // What a virus scanner does: hold the new file for a moment in a way
+        // that forbids renaming it. It has the file before the rename starts.
+        let held = from.clone();
+        let holding = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let holding2 = std::sync::Arc::clone(&holding);
+        let scanner = std::thread::spawn(move || {
+            let handle = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1) // FILE_SHARE_READ: no renames while this is open
+                .open(&held)
+                .expect("hold the file");
+            holding2.wait();
+            std::thread::sleep(Duration::from_millis(40));
+            drop(handle);
+        });
+        holding.wait();
+
+        let result = rename_patiently(&from, &to);
+        scanner.join().expect("scanner thread");
+        result.expect("the rename went through once the file was released");
+        assert_eq!(fs::read(&to).expect("read"), b"x");
     }
 
     #[test]

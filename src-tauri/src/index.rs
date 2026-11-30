@@ -588,39 +588,9 @@ pub(crate) mod testdata {
     use std::fs;
     use std::io::Write;
     use std::path::Path;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::HEADER_LEN;
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    /// A private directory holding only throw-away bytes; removed when dropped.
-    pub struct TempDir(pub std::path::PathBuf);
-
-    impl TempDir {
-        pub fn new() -> TempDir {
-            let dir = std::env::temp_dir().join(format!(
-                "tt-slideviewer-test-{}-{}",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).expect("create temp dir");
-            TempDir(dir)
-        }
-    }
-
-    impl Default for TempDir {
-        fn default() -> Self {
-            TempDir::new()
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    pub(crate) use crate::testutil::TempDir;
 
     /// Appends tile records for one data file to the directory's Index.dat
     /// (creating the file with its header if needed) and writes the data file.

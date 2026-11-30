@@ -3,6 +3,8 @@ pub mod index;
 pub mod seam;
 pub mod slide;
 mod store;
+#[cfg(test)]
+mod testutil;
 
 use std::sync::{Arc, Mutex};
 
