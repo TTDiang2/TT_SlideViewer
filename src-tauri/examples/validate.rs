@@ -1,28 +1,35 @@
-//! Data-integrity probe for a slide library:
+//! Data-integrity probe for a slide library using the OpenSlide engine:
 //!
 //! ```text
-//! cargo run --release --example validate -- <DATA root> [--anonymize] [--seams]
+//! cargo run --release --example validate -- <DATA root> [--anonymize]
 //! ```
 //!
-//! Parses every slide, checks the level pyramid and JPEG markers, and prints a
-//! table. With `--seams` it also measures every slide's photo boundaries, so
-//! two versions of the detector can be compared on the same data. With
-//! `--anonymize` slides are listed as "slide N" - use it whenever the output
-//! may leave the machine.
+//! Opens every slide file through OpenSlide, prints its properties and
+//! associated images, and reads sample tiles from every level to verify JPEG
+//! output.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use tt_slideviewer_lib::index;
-use tt_slideviewer_lib::seam;
 use tt_slideviewer_lib::slide::Slide;
+
+const EXTENSIONS: &[&str] = &[
+    "mrxs", "svs", "ndpi", "scn", "bif", "vms", "vmu", "tif", "tiff", "svslide",
+];
+
+fn is_slide_file(p: &Path) -> bool {
+    p.is_file()
+        && p.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+            .unwrap_or(false)
+}
 
 fn main() {
     let flags: Vec<String> = std::env::args().skip(1).collect();
     let anonymize = flags.iter().any(|a| a == "--anonymize");
-    let with_seams = flags.iter().any(|a| a == "--seams");
     let Some(root) = flags.iter().find(|a| !a.starts_with("--")) else {
-        eprintln!("usage: validate <DATA root> [--anonymize] [--seams]");
+        eprintln!("usage: validate <DATA root> [--anonymize]");
         std::process::exit(2);
     };
     let root = PathBuf::from(root);
@@ -30,152 +37,137 @@ fn main() {
         eprintln!("not a directory: {}", root.display());
         std::process::exit(2);
     }
-    let mut dirs: Vec<_> = fs::read_dir(&root)
+    let mut files: Vec<_> = fs::read_dir(&root)
         .expect("DATA root")
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.join("Index.dat").exists())
+        .filter(|p| is_slide_file(p))
         .collect();
-    dirs.sort();
+    files.sort();
 
     let mut failures = 0usize;
     let mut total_tiles = 0usize;
-    let mut seams_measured = 0usize;
-    for (n, dir) in dirs.iter().enumerate() {
-        let name = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let shown = |what: &str| {
+    for (n, file) in files.iter().enumerate() {
+        let name = file
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let shown = || {
             if anonymize {
-                format!("slide {:02}{}", n + 1, what)
+                format!("slide {:02}", n + 1)
             } else {
-                format!("{name}{}", what)
+                name.clone()
             }
         };
-        let slide = match Slide::open(dir) {
+        let slide = match Slide::open(file) {
             Ok(slide) => slide,
             Err(e) => {
                 failures += 1;
-                println!("FAIL {} | {e}", shown(""));
+                println!("FAIL {} | {e}", shown());
                 continue;
             }
         };
-        let idx = &slide.index;
-        let levels: Vec<String> = idx
+        let levels: Vec<String> = slide
             .levels
             .iter()
-            .enumerate()
-            .filter(|(_, l)| !l.tiles.is_empty())
-            .map(|(i, l)| format!("L{}:{}({}x{})", i, l.tiles.len(), l.w, l.h))
+            .map(|l| {
+                format!(
+                    "L{}:{}x{}@{} ({}x{} tiles)",
+                    l.level, l.width, l.height, l.downsample, l.cols, l.rows
+                )
+            })
             .collect();
-        let mut checked = 0;
-        let mut bad = 0;
-        for (li, l) in idx.levels.iter().enumerate() {
-            if l.tiles.is_empty() {
+
+        let mut checked = 0usize;
+        let mut bad = 0usize;
+        for (li, lv) in slide.levels.iter().enumerate() {
+            if lv.cols == 0 || lv.rows == 0 {
                 continue;
             }
-            let step = (l.tiles.len() / 6).max(1);
-            for t in l.tiles.iter().step_by(step) {
+            let samples = [
+                (0u32, 0u32),
+                (lv.cols / 2, lv.rows / 2),
+                (lv.cols - 1, lv.rows - 1),
+            ];
+            let mut seen = Vec::new();
+            for (x, y) in samples {
+                if seen.contains(&(x, y)) {
+                    continue;
+                }
+                seen.push((x, y));
                 checked += 1;
-                match slide.read_tile(t) {
+                match slide.read_tile_jpeg(li, x, y) {
                     Some(b) => {
-                        if b.len() < 128 || b[0] != 0xFF || b[1] != 0xD8 {
+                        if b.len() < 128
+                            || b[0] != 0xFF
+                            || b[1] != 0xD8
+                            || b[b.len() - 2] != 0xFF
+                            || b[b.len() - 1] != 0xD9
+                        {
                             bad += 1;
-                        }
-                        if b[b.len() - 2] != 0xFF || b[b.len() - 1] != 0xD9 {
-                            bad += 1;
-                        }
-                        // every tile must have the size the renderer assumes
-                        if index::jpeg_dimensions(&b) != Some((idx.tile_w, idx.tile_h)) {
-                            bad += 1;
-                            eprintln!(
-                                "  tile size differs from {}x{} at L{li} {} {}",
-                                idx.tile_w, idx.tile_h, t.x, t.y
-                            );
+                            eprintln!("  bad JPEG at L{li} tile {x},{y}");
                         }
                     }
                     None => {
                         bad += 1;
-                        eprintln!("  missing tile L{li} {} {} file {} off {}", t.x, t.y, t.file, t.offset);
+                        eprintln!("  missing tile at L{li} tile {x},{y}");
                     }
                 }
             }
         }
+
+        let associated = slide.associated_images.clone();
+        let mut assoc_ok = 0usize;
+        for name in &associated {
+            if let Some((w, h, px)) = slide.associated_image(name, 0) {
+                if w > 0 && h > 0 && px.len() == (w as usize * h as usize * 4) {
+                    assoc_ok += 1;
+                } else {
+                    bad += 1;
+                    eprintln!("  bad associated image {name}: {w}x{h}");
+                }
+            } else {
+                bad += 1;
+                eprintln!("  could not read associated image {name}");
+            }
+        }
+
+        let props = slide.properties.len();
+        if props == 0 {
+            bad += 1;
+            eprintln!("  slide reported no OpenSlide properties");
+        }
         total_tiles += slide.tile_count();
-        let level_count = idx.levels.iter().filter(|l| !l.tiles.is_empty()).count();
-        let ok = bad == 0 && level_count >= 1;
+
+        let ok = bad == 0 && checked > 0 && !slide.levels.is_empty();
         if !ok {
             failures += 1;
         }
         println!(
-            "{} {} | {} levels, {} tiles | tile {}x{} grid {}x{} | mpp {:.4} | canvas {}x{} | bbox {:?} | checked {} bad {}",
+            "{} {} | vendor {} | {} levels | {} tiles | mpp {:.4} | canvas {}x{} | bbox {:?} | props {} | associated {}/{} | checked {} bad {}",
             if ok { "OK  " } else { "FAIL" },
-            shown(""),
-            level_count,
+            shown(),
+            slide.vendor,
+            slide.levels.len(),
             slide.tile_count(),
-            idx.tile_w,
-            idx.tile_h,
-            idx.grid_w,
-            idx.grid_h,
-            idx.mpp0,
-            idx.w0,
-            idx.h0,
-            idx.bbox0,
+            slide.mpp_x,
+            slide.w0,
+            slide.h0,
+            slide.bbox0,
+            props,
+            assoc_ok,
+            associated.len(),
             checked,
             bad
         );
         println!("     {}", levels.join(" "));
-        // Every level's extent, scaled back, must reach the level-0 canvas.
-        // Coarse levels are whole-slide overviews that may include padding, so
-        // only a shortfall is worth noting.
-        for (li, l) in idx.levels.iter().enumerate() {
-            if l.tiles.is_empty() {
-                continue;
-            }
-            let (w0, h0) = (l.w << li, l.h << li);
-            if w0 + (1 << li) as u64 * idx.tile_w as u64 * 2 < idx.w0
-                || h0 + (1 << li) as u64 * idx.tile_h as u64 * 2 < idx.h0
-            {
-                println!("     note: L{li} extent {w0}x{h0} covers less than the canvas");
-            }
-        }
-
-        if with_seams {
-            let table = match seam::detect(&slide, 0) {
-                Ok(t) => t,
-                Err(e) => {
-                    failures += 1;
-                    println!("     seam detection FAILED: {e}");
-                    continue;
-                }
-            };
-            seams_measured += 1;
-            let list = |m: &std::collections::BTreeMap<u32, u32>| {
-                m.iter().map(|(k, v)| format!("{k}:{v}")).collect::<Vec<_>>().join(",")
-            };
-            println!(
-                "     seams: hits {} ({} rows + {} cols) u_row {} u_col {} tested {} divisions {}",
-                table.hits,
-                table.rows0.len(),
-                table.cols0.len(),
-                table.u_row,
-                table.u_col,
-                table.tested,
-                table.divisions
-            );
-            println!("     seams rows {}", list(&table.rows0));
-            println!("     seams cols {}", list(&table.cols0));
-        }
     }
 
     println!(
-        "\n{} slides, {} tiles, {} failures{}",
-        dirs.len(),
+        "\n{} slides, {} tiles, {} failures",
+        files.len(),
         total_tiles,
-        failures,
-        if with_seams {
-            format!(", seams measured on {seams_measured}")
-        } else {
-            String::new()
-        }
+        failures
     );
     if failures > 0 {
         std::process::exit(1);

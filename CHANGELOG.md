@@ -4,6 +4,40 @@
 
 Changes are recorded here per release, in Chinese with an English summary.
 
+## [2.0.0] — 2026-12-29
+
+**EN:** Major architecture upgrade. Replaces the custom MIRAX parser and correlation-based seam guessing with OpenSlide 4.0.1 (`libopenslide-1.dll`, dynamically loaded via `libloading` under LGPL-2.1), eliminating both horizontal overlap drift and up to 19 px perpendicular camera shear across all photo boundaries while adding native multi-format support (`.mrxs`, `.svs`, `.ndpi`, `.scn`, `.bif`, `.tif`). Fixes every high/medium frontend and backend bug discovered in audit (export coordinates, tile-batch truncation, slide-switch races, `TileCache` bitmap leaks, async tile/export I/O, LRU handle eviction, stable `quickhash-1`/`SLIDE_ID` persistence with automatic migration). Adds full digital-pathology viewer features: single-file & drag-and-drop opening, Label/Macro & metadata viewer, objective magnification presets (`1×–40×`), polygon/ellipse/polyline/angle measurements, manual & automatic ROI cell/nuclei counting (pure-Rust Ruifrok-Johnston H&E & IHC H-DAB deconvolution + live preview), annotation manager with Excel-friendly CSV & GeoJSON import/export, ROI export with overlays/scale bar/clipboard, unified affine view rotation & flip, dual-pane registration lock with right-pane annotations, and GPU image display adjustments.
+
+### 重大变更（底座升级）
+
+- **底层引擎切换为 OpenSlide 4.0.1**：通过 Rust `libloading` 运行时动态加载随包附带的单个 `libopenslide-1.dll`（8.3 MB，LGPL-2.1 合规）。直接读取扫描仪原始 `StitchingIntensityLayer` 逐照片二维坐标，彻底消除旧版 1D 接缝模型残余的横向漂移与最大 19 px 垂直剪切错位，打开即严丝合缝，不再需要后台接缝分析与手工补缝面板。
+- **多格式病理切片支持**：原生支持 `.mrxs`、`.svs`、`.ndpi`、`.scn`、`.bif`、`.vms`、`.vmu`、`.tif/.tiff`、`.svslide`。
+- **稳定切片标识与自动迁移**：标注与上次视野改按 `openslide.quickhash-1` / `SLIDE_ID` 存储，并自动迁移旧版按绝对路径保存的数据，移动目录或换电脑不再丢失标注。
+
+### 新增
+
+- **框内自动细胞/细胞核计数（纯 Rust 染色解混）**：支持选中任意矩形/多边形一键「自动计数」或直接「框选自动计数」；内置 Ruifrok-Johnston 颜色解混（**H&E 细胞核** + **IHC H-DAB 阳性/阴性阳性率**）与多尺度 DoG 粘连拆分；支持灵敏度、最小/最大核直径（µm）、粘连拆分与 DAB 阈值实时滑杆预览、细胞密度（个/mm²）即时统计，一键采纳为可手动补点/删点与 `Ctrl+Z` 整批撤销的计数点。
+- **单文件打开、全窗口拖放与最近打开**：支持直接选择或拖入任意切片文件或目录打开，记录最近 8 条打开历史。
+- **玻片标签（Label）、宏观全貌图（Macro）与元数据面板（`I`）**：一键查看扫描仪厂商、物镜倍率、mpp X/Y、物理毫米尺寸、金字塔层级与全部 OpenSlide 属性，并支持标签/全貌图 90° 旋转检查。
+- **标准物镜等效倍率栏**：工具栏提供 `1× / 2× / 4× / 10× / 20× / 40× / 适应 / 1:1` 一键切换，状态栏同步显示等效物镜倍率。
+- **完整几何测量与控制点编辑**：新增多边形（面积+周长）、椭圆（面积+周长+长短轴）、折线（累计长度）、角度测量与分类点计数；矩形同步显示宽×高与面积；所有形状选中后支持拖动顶点/角点缩放编辑与自由改色。
+- **标注管理侧边面板与 CSV / GeoJSON 导入导出**：支持跳转定位、单项/全局显隐、改名改色、计数分类汇总，一键导出带 UTF-8 BOM 的 Excel 友好 CSV 测量表及无损 GeoJSON（支持重新导入）。
+- **论文级 ROI 导出弹窗**：支持当前视野 / 框选区域、指定目标层级/倍率（2500 万像素上限保护）、PNG / JPEG、独立开关「叠加标注」与「叠加比例尺」，以及一键复制到剪贴板。
+- **视图旋转与翻转**：统一仿射变换引擎支持 `[` / `]` 90° 旋转、自由角度旋转及水平/垂直翻转，标注、拖拽、小地图旋转视口框全程同步。
+- **双联对比配准锁定与右栏标注**：支持先「自由对齐」独立平移/缩放/旋转两张连续切片，再「配准锁定」保持相对位置/倍率/角度联动；开放右栏标注、测距与活动焦点切换。
+- **图像显示调节**：亮度、对比度、Gamma、饱和度实时 GPU 预览与预设（默认 / H&E 增强 / 高对比 / 灰度），导出图像同步应用相同调节。
+
+### 修复
+
+- 修复高倍/大屏下前端 400 块分批请求超过后端 256 块上限导致局部瓦片被误标为缺失、永久停留在模糊占位图的问题。
+- 修复快速切切片时旧切片未清空导致“画 A 编 B”的竞态。
+- 修复 `TileCache.put` 并发解码/清空时的 `ImageBitmap` GPU 内存泄漏。
+- 修复粗层 fallback 瓦片开启 `imageSmoothingEnabled` 后未恢复导致清晰瓦片发虚的问题，以及边缘不足整块瓦片被拉伸的问题。
+- 修复 `get_tiles` 与配置/导出落盘阻塞主线程或异步 worker 的问题；后端增加路径级并发写锁、唯一临时文件、毫秒级损坏隔离与导出路径安全校验。
+- 后端切片缓存引入 LRU 上限（10 个句柄）与切目录自动释放，彻底解决 Windows 下数据目录被占用无法移动/删除的问题。
+- 前端配置/标注/视野持久化改为串行保存队列防乱序覆盖；撤销栈改为按切片独立作用域；无选中按 `Delete`/`Backspace` 不再误删最后一条标注。
+- 切片列表改用自然数字排序与完整文件名展示，牙科部位（腭/牙龈）与牙位（G1–G8）筛选改为自动识别按需显示。
+
 ## [1.3.0] — 2026-11-30
 
 **EN:** A hardening release. Fixes a measurement error across photo boundaries (each crossed boundary inflated a line by ~35 µm), a window that came back too small on high-DPI displays, and several UI defects. Geometry is now read from each slide's own files instead of being hard-coded; app-data files are written safely and a damaged file is never overwritten; a bad tile or an out-of-range level is reported instead of ending the process. Shapes can be selected, moved and captioned; annotations and stitch operations share one undo history. First release with tests and CI.

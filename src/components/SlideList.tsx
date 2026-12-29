@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronsLeft,
   ChevronsRight,
+  Clock,
+  FilePlus,
   FolderOpen,
   Keyboard,
   Loader2,
@@ -35,6 +37,16 @@ interface Props {
   onOpenSettings: () => void;
   onOpenHelp: () => void;
   onReload: () => void;
+  /** open a single slide file through the file dialog */
+  onOpenFile: () => void;
+  /** recent single-file paths, newest first */
+  recent: string[];
+  onOpenRecent: (path: string) => void;
+}
+
+function baseName(p: string): string {
+  const parts = p.split(/[\\/]/);
+  return parts[parts.length - 1] || p;
 }
 
 function Thumb({ id }: { id: string }) {
@@ -74,7 +86,7 @@ function emptyMessage(root: string, loaded: boolean, filtered: boolean) {
   if (!root) return "请先选择数据目录";
   if (!loaded) return undefined;
   if (filtered) return "没有匹配的切片";
-  return "该目录下没有找到可用的切片（每个病例文件夹需要包含 Index.dat）";
+  return "该目录下没有找到可识别的切片文件";
 }
 
 export function SlideList({
@@ -89,12 +101,16 @@ export function SlideList({
   onOpenSettings,
   onOpenHelp,
   onReload,
+  onOpenFile,
+  recent,
+  onOpenRecent,
 }: Props) {
   const [q, setQ] = useState("");
   const [site, setSite] = useState("all");
   const [tooth, setTooth] = useState("all");
   const [collapsed, setCollapsed] = useState(false);
   const [showSkipped, setShowSkipped] = useState(false);
+  const [showRecent, setShowRecent] = useState(false);
 
   const sites = useMemo(() => {
     const s = new Set<string>();
@@ -108,10 +124,17 @@ export function SlideList({
   }, [slides]);
 
   const filtered = site !== "all" || tooth !== "all" || q !== "";
+  const query = q.trim().toLowerCase();
   const shown = slides.filter((s) => {
     if (site !== "all" && s.site !== site) return false;
     if (tooth !== "all" && s.tooth !== tooth) return false;
-    if (q && !s.name.toLowerCase().includes(q.toLowerCase())) return false;
+    if (query) {
+      const haystack = [s.name, s.case_no, s.site, s.tooth, s.vendor]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      if (!haystack.includes(query)) return false;
+    }
     return true;
   });
 
@@ -189,20 +212,22 @@ export function SlideList({
         </button>
 
         <div className="px-3">
-          <CompactSearchBar value={q} onChange={setQ} placeholder="搜索病例号 / 牙位" />
+          <CompactSearchBar value={q} onChange={setQ} placeholder="搜索切片名称 / 编号..." />
           {/* The site tabs and the tooth filter each get a row of their own:
               side by side they did not fit the fixed sidebar width. */}
-          <div className="mt-2">
-            <AnimatedTabs
-              className="min-w-0"
-              tabsContainerClassName="w-full self-stretch bg-background overflow-x-auto"
-              tabs={[{ id: "all", label: "全部" }, ...sites.map((s) => ({ id: s, label: s }))]}
-              activeTab={site}
-              onChange={setSite}
-              renderContent={false}
-              layoutId="site-tab-indicator"
-            />
-          </div>
+          {sites.length > 0 && (
+            <div className="mt-2">
+              <AnimatedTabs
+                className="min-w-0"
+                tabsContainerClassName="w-full self-stretch bg-background overflow-x-auto"
+                tabs={[{ id: "all", label: "全部" }, ...sites.map((s) => ({ id: s, label: s }))]}
+                activeTab={site}
+                onChange={setSite}
+                renderContent={false}
+                layoutId="site-tab-indicator"
+              />
+            </div>
+          )}
           {teeth.length > 1 && (
             <div className="mt-2">
               <SpringSelect
@@ -241,17 +266,25 @@ export function SlideList({
             >
               <Thumb id={s.id} />
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="truncate text-xs font-medium text-foreground">
-                    {s.case_no}
-                    {s.tooth ? ` · ${s.tooth}` : ""}
-                  </span>
-                  {s.site && (
-                    <Badge tone="neutral" className="h-5 shrink-0 px-2 text-[10px]">
-                      {s.site}
-                    </Badge>
-                  )}
+                <div className="truncate text-xs font-medium text-foreground" title={s.name}>
+                  {s.name}
                 </div>
+                {(s.case_no || s.tooth || s.site) && (
+                  <div className="mt-0.5 flex items-center gap-1.5">
+                    {(s.case_no || s.tooth) && (
+                      <span className="truncate text-[10.5px] text-tertiary">
+                        {s.case_no}
+                        {s.case_no && s.tooth ? " · " : ""}
+                        {s.tooth}
+                      </span>
+                    )}
+                    {s.site && (
+                      <Badge tone="neutral" className="h-4 shrink-0 px-1.5 text-[9.5px]">
+                        {s.site}
+                      </Badge>
+                    )}
+                  </div>
+                )}
                 <div className="mt-0.5 truncate text-[11px] tabnum text-tertiary">
                   {s.levels} 级 · {s.tiles.toLocaleString()} 块 · {s.size_mb} MB
                 </div>
@@ -288,9 +321,50 @@ export function SlideList({
         )}
 
         <div className="shrink-0 border-t border-border p-2">
+          {showRecent && recent.length > 0 && (
+            <div className="mb-1.5 rounded-lg border border-border bg-background p-1">
+              <div className="flex items-center justify-between px-1 pb-1">
+                <span className="text-[10px] uppercase tracking-[0.08em] text-tertiary">最近打开</span>
+                <button
+                  type="button"
+                  className="cursor-pointer rounded px-1 text-[10px] text-tertiary hover:bg-surface-hover hover:text-foreground"
+                  onClick={() => setShowRecent(false)}
+                >
+                  关闭
+                </button>
+              </div>
+              <ul className="space-y-0.5">
+                {recent.map((p) => (
+                  <li key={p}>
+                    <button
+                      type="button"
+                      title={p}
+                      onClick={() => {
+                        setShowRecent(false);
+                        onOpenRecent(p);
+                      }}
+                      className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] text-secondary transition-colors hover:bg-surface-hover hover:text-foreground"
+                    >
+                      <Clock size={11} strokeWidth={1.5} className="shrink-0 text-tertiary" />
+                      <span className="min-w-0 flex-1 truncate">{baseName(p)}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           <div className="truncate px-1 pb-1 text-[10px] text-tertiary" title={root}>
             {root || "未选择数据目录"}
           </div>
+          <Button
+            variant="outline"
+            size="sm"
+            className="mb-1 h-7 w-full text-[11px]"
+            leftIcon={<FilePlus size={13} strokeWidth={1.5} />}
+            onClick={onOpenFile}
+          >
+            打开切片文件
+          </Button>
           <div className="flex gap-1">
             <Button
               variant="outline"
@@ -301,6 +375,19 @@ export function SlideList({
             >
               {root ? "更换目录" : "选择目录"}
             </Button>
+            {recent.length > 0 && (
+              <DirectionalTooltip content="最近打开的文件" side="top" delayDuration={260}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className={cn("h-7 w-8 px-0", showRecent && "bg-accent-dim text-primary")}
+                  aria-label="最近打开的文件"
+                  onClick={() => setShowRecent((v) => !v)}
+                >
+                  <Clock size={13} strokeWidth={1.5} />
+                </Button>
+              </DirectionalTooltip>
+            )}
             <DirectionalTooltip content="重新扫描数据目录" side="top" delayDuration={260}>
               <Button
                 variant="outline"

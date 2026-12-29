@@ -1,15 +1,15 @@
-import {
+﻿import {
   forwardRef,
   useCallback,
   useEffect,
+  useId,
   useImperativeHandle,
   useRef,
   useState,
 } from "react";
-import { Plus, Trash2, Type } from "lucide-react";
-import { getTiles } from "@/lib/ipc";
+import { Plus, ScanSearch, Trash2, Type } from "lucide-react";
+import { getTiles, readRegion, type DetectedCell, type LevelInfo } from "@/lib/ipc";
 import { TileCache, tileCache } from "@/lib/tileCache";
-import { SeamMap, type SeamTable } from "@/lib/seam";
 import {
   clamp,
   DEFAULT_GRID_H,
@@ -17,17 +17,38 @@ import {
   DEFAULT_TILE_H,
   DEFAULT_TILE_W,
   fitScale,
+  flipAround,
   formatUm,
   layer0Distance,
   layer0ToScreen,
-  pickLevel,
+  niceScaleBar,
+  normalizeAngle,
+  pickLevelForScale,
+  rotateAround,
   screenToLayer0,
   visibleLayer0,
   zoomAt,
   type Rect,
   type Viewport,
 } from "@/lib/coords";
-import type { Annotation, Pt, Tool } from "@/lib/types";
+import { DEFAULT_ADJUSTMENTS, type Annotation, type ImageAdjustments, type Pt, type Tool } from "@/lib/types";
+import { applyAdjustmentsToImageData, isNeutralAdjustments } from "@/lib/imageAdjust";
+import {
+  annotationHandlePoints,
+  countIndices,
+  drawAnnotation,
+  drawBadge,
+  rectCorners,
+  LABEL_FONT,
+  TEXT_STACK,
+} from "@/lib/annotationDraw";
+import {
+  angleDegrees,
+  annotationMetrics,
+  formatAngle,
+  pointInEllipse,
+  pointInPolygon,
+} from "@/lib/geometry";
 
 export interface ViewerStatus {
   level: number;
@@ -36,50 +57,67 @@ export interface ViewerStatus {
   y: number;
 }
 
+export interface ExportOptions {
+  rect?: Rect | null;
+  targetLevel?: number;
+  includeOverlays?: boolean;
+  includeScaleBar?: boolean;
+  format?: "png" | "jpeg";
+}
+
 export interface ViewerHandle {
   fit: () => void;
   actualSize: () => void;
   zoomBy: (factor: number) => void;
+  /** set an absolute scale around the viewport centre */
+  zoomToScale: (scale: number) => void;
   setViewport: (vp: Viewport) => void;
   getViewport: () => Viewport;
   getSize: () => { w: number; h: number };
   /** layer-0 point currently at the centre of the viewport */
   getCenter: () => Pt;
   /** show `scale` screen px per layer-0 px, with layer-0 point `p` at the centre */
-  setCenter: (p: Pt, scale: number) => void;
+  setCenter: (p: Pt, scale: number, angle?: number) => void;
+  /** rotate clockwise around the viewport centre */
+  rotateBy: (deg: number) => void;
+  /** set absolute clockwise rotation in degrees around the viewport centre */
+  setAngle: (deg: number) => void;
+  /** mirror across the viewport axis through the centre */
+  flip: (axis: "x" | "y") => void;
+  /** clear rotation and flips, keeping the current centre and scale */
+  resetTransform: () => void;
   cancel: () => void;
-  exportImage: (rect: Rect | null, targetLevel?: number) => Promise<Blob | null>;
+  exportImage: (options?: ExportOptions) => Promise<Blob | null>;
 }
 
 interface Props {
   slideId: string;
-  levels: number[];
+  levels: LevelInfo[];
   mpp: number;
   bbox: [number, number, number, number];
   canvasW: number;
   canvasH: number;
-  /** per-level scanner-overlap table; null = nominal tile grid */
-  seamTable?: SeamTable | null;
   /** 0 = standard, 1 = one level finer, 8 = always layer 0 */
   levelBias?: number;
-  /**
-   * Tile size and index grid of this slide, as reported by slide_info from
-   * Slidedat.ini. They differ between scanners, so nothing here may assume
-   * the defaults.
-   */
+  /** Tile size and index grid reported by slide_info. */
   tileW?: number;
   tileH?: number;
   gridW?: number;
   gridH?: number;
   /** hold-Space panning: a drag pans whatever tool is active */
   forcePan?: boolean;
-  /** click-to-mark mode: hover snaps to the nearest tile boundary */
-  seamPick?: boolean;
-  onSeamPick?: (axis: "row" | "col", index: number, level: number, at: { x: number; y: number }) => void;
   tool: Tool;
   annotations: Annotation[];
   color: string;
   selectedId: string | null;
+  /** hide every annotation on this canvas (panel-level visibility toggle) */
+  allHidden?: boolean;
+  /** ink for newly created marks; defaults to `color` */
+  activeColor?: string;
+  /** category used when the count tool drops a marker */
+  countCategory?: { name: string; color: string };
+  /** live display adjustments (screen preview + exported pixels) */
+  adjustments?: ImageAdjustments;
   onStatus: (s: ViewerStatus) => void;
   onView: (vp: Viewport, size: { w: number; h: number }) => void;
   onAddAnnotation: (a: Omit<Annotation, "id">) => Annotation | void;
@@ -88,6 +126,10 @@ interface Props {
   onSelect: (id: string | null) => void;
   onTextRequest: (p: Pt) => void;
   onEditText: (id: string) => void;
+  /** live auto-count preview markers, in layer-0 pixels */
+  previewCells?: DetectedCell[] | null;
+  /** selection toolbar shortcut for rect / polygon ROIs */
+  onAutoCountAnnotation?: (id: string) => void;
   /** a tile batch could not be read (for example the data folder went away) */
   onTileError?: (message: string) => void;
 }
@@ -100,9 +142,7 @@ function cssVar(name: string, fallback: string): string {
 
 /* ------------------------------------------------------------------ maths */
 
-const LABEL_FONT = "11px Inter, system-ui, sans-serif";
-const TEXT_STACK = 'Inter, "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif';
-/** Ink choices offered when a text annotation is selected. */
+/** Ink choices offered when an annotation is selected. */
 const TEXT_COLORS = ["#f2f2f2", "#c9a227", "#e24b4a", "#3b82f6", "#22c55e", "#1b1b1e"];
 
 function dist(a: Pt, b: Pt) {
@@ -135,6 +175,12 @@ function normRect(a: Pt, b: Pt): Rect {
   return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(b.x - a.x), h: Math.abs(b.y - a.y) };
 }
 
+/** Translation placing layer-0 point `p` at the centre of a w×h viewport. */
+function centerOn(vp: Viewport, p: Pt, w: number, h: number) {
+  const q = layer0ToScreen({ ...vp, tx: 0, ty: 0 }, p.x, p.y);
+  return { tx: w / 2 - q.x, ty: h / 2 - q.y };
+}
+
 /** Distance from the pointer to the outline of rectangle `r` (positive inside as well). */
 function distToRectOutline(p: Pt, r: Rect) {
   const dx = Math.max(r.x - p.x, 0, p.x - (r.x + r.w));
@@ -151,22 +197,40 @@ function distToPolyline(p: Pt, pts: Pt[]) {
   return best;
 }
 
-function isShape(t: Annotation["type"]) {
-  return t === "rect" || t === "arrow" || t === "freehand";
-}
-
 /**
- * Does the pointer touch a shape?  An unselected shape answers only on its
- * outline, so the area it encloses stays free for panning; once selected it
- * answers anywhere inside as well, which is what makes it draggable.
+ * Does the pointer touch an annotation body? Rectangles keep the old rule
+ * (outline only until selected) so their interior stays free for panning;
+ * filled polygons / ellipses answer inside as well. All other types use a
+ * segment-distance test, counts a radius around their dot.
  */
 function shapeHit(p: Pt, a: Annotation, vp: Viewport, selected: boolean): boolean {
   const pts = a.points.map((q) => layer0ToScreen(vp, q.x, q.y));
-  if (a.type === "rect" && pts.length >= 2) {
-    const r = normRect(pts[0], pts[1]);
-    return selected ? inRect(p, r, 6) : distToRectOutline(p, r) <= 6;
+  if (!pts.length) return false;
+  const pad = selected ? 9 : 6;
+  switch (a.type) {
+    case "rect": {
+      if (pts.length < 2) return false;
+      const r = normRect(pts[0], pts[1]);
+      return selected ? inRect(p, r, 6) : distToRectOutline(p, r) <= 6;
+    }
+    case "ellipse": {
+      if (pts.length < 2) return false;
+      const r = normRect(pts[0], pts[1]);
+      return pointInEllipse(p, pts[0], pts[1]) || distToRectOutline(p, r) <= 8;
+    }
+    case "polygon": {
+      if (pts.length < 3) return false;
+      return pointInPolygon(p, pts) || distToPolyline(p, [...pts, pts[0]]) <= pad;
+    }
+    case "polyline":
+      return pts.length >= 2 && distToPolyline(p, pts) <= pad;
+    case "angle":
+      return pts.length >= 2 && distToPolyline(p, pts) <= pad + 2;
+    case "count":
+      return dist(p, pts[0]) <= 12;
+    default:
+      return pts.length >= 2 && distToPolyline(p, pts) <= pad;
   }
-  return pts.length >= 2 && distToPolyline(p, pts) <= (selected ? 9 : 6);
 }
 
 /** Stroke the current path with a wide translucent band: the selected state of a line. */
@@ -275,7 +339,8 @@ type Hit =
   | { kind: "end"; id: string; which: 0 | 1 }
   | { kind: "text"; id: string }
   | { kind: "shape"; id: string }
-  | { kind: "mark"; id: string; index: number };
+  | { kind: "mark"; id: string; index: number }
+  | { kind: "handle"; id: string; index: number };
 
 type Gesture =
   | { kind: "pan"; x: number; y: number; vx: number; vy: number }
@@ -284,7 +349,89 @@ type Gesture =
   | { kind: "label"; id: string; x: number; y: number; off: [number, number] }
   | { kind: "move"; id: string; x: number; y: number; from: Pt }
   | { kind: "moveshape"; id: string; x: number; y: number; from: Pt[] }
-  | { kind: "end"; id: string; which: 0 | 1; other: Pt };
+  | { kind: "end"; id: string; which: 0 | 1; other: Pt }
+  | {
+      kind: "handle";
+      id: string;
+      index: number;
+      from: Pt[];
+      /** opposite corner for rect / ellipse handles */
+      opp: Pt | null;
+      moved: boolean;
+    };
+
+type MultiDraft = {
+  kind: "polygon" | "polyline" | "angle";
+  pts: Pt[];
+  cursor: Pt;
+};
+
+function levelDownsample(l: LevelInfo) {
+  return l.downsample > 0 ? l.downsample : 2 ** l.level;
+}
+
+/** Tile grid dimensions of one pyramid level. */
+function gridOfLevel(
+  level: LevelInfo | undefined,
+  tileW: number,
+  tileH: number,
+  gridW: number,
+  gridH: number,
+) {
+  if (!level) return { gw: gridW, gh: gridH };
+  return {
+    gw: level.width > 0 ? Math.max(1, Math.ceil(level.width / tileW)) : gridW,
+    gh: level.height > 0 ? Math.max(1, Math.ceil(level.height / tileH)) : gridH,
+  };
+}
+
+interface VisibleGrid {
+  ox: number;
+  oy: number;
+  /** screen px per level pixel */
+  s: number;
+  gw: number;
+  gh: number;
+  gx0: number;
+  gy0: number;
+  gx1: number;
+  gy1: number;
+}
+
+/**
+ * The exact grid bounds drawn for the current viewport. Both `draw()` and
+ * `scheduleFetch()` call this so the renderer never asks for a different set of
+ * tiles than it paints.
+ */
+function visibleGrid(
+  vp: Viewport,
+  size: { w: number; h: number },
+  level: LevelInfo,
+  tileW: number,
+  tileH: number,
+  gridW: number,
+  gridH: number,
+  dpr: number,
+): VisibleGrid {
+  const ds = levelDownsample(level);
+  const s = vp.scale * ds;
+  const ox = Math.round(vp.tx * dpr) / dpr;
+  const oy = Math.round(vp.ty * dpr) / dpr;
+  const { gw, gh } = gridOfLevel(level, tileW, tileH, gridW, gridH);
+  if (!(s > 0) || size.w <= 0 || size.h <= 0) {
+    return { ox, oy, s, gw, gh, gx0: 0, gy0: 0, gx1: -1, gy1: -1 };
+  }
+  // Visible layer-0 AABB of all four screen corners, so rotated/flipped views
+  // fetch and paint every tile that can appear on screen.
+  const r = visibleLayer0({ ...vp, tx: ox, ty: oy }, size.w, size.h);
+  const tw = tileW * ds;
+  const th = tileH * ds;
+  const gx0 = Math.max(0, Math.floor(r.x / tw + 1e-9));
+  const gy0 = Math.max(0, Math.floor(r.y / th + 1e-9));
+  const gx1 = Math.min(gw - 1, Math.ceil((r.x + r.w) / tw - 1e-9) - 1);
+  const gy1 = Math.min(gh - 1, Math.ceil((r.y + r.h) / th - 1e-9) - 1);
+  return { ox, oy, s, gw, gh, gx0, gy0, gx1, gy1 };
+}
 
 export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanvas(
   props,
@@ -297,20 +444,21 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     bbox,
     canvasW,
     canvasH,
-    seamTable,
     levelBias = 0,
     tileW = DEFAULT_TILE_W,
     tileH = DEFAULT_TILE_H,
     gridW = DEFAULT_GRID_W,
     gridH = DEFAULT_GRID_H,
     forcePan = false,
-    seamPick,
     onTileError,
-    onSeamPick,
     tool,
     annotations,
     color,
     selectedId,
+    allHidden = false,
+    activeColor,
+    countCategory,
+    adjustments,
     onStatus,
     onView,
     onAddAnnotation,
@@ -319,10 +467,12 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     onSelect,
     onTextRequest,
     onEditText,
+    previewCells,
+    onAutoCountAnnotation,
   } = props;
 
   /** index of the deepest pyramid level this slide has */
-  const topLevel = levels.length ? Math.max(...levels) : 0;
+  const topLevel = levels.length ? Math.max(...levels.map((l) => l.level)) : 0;
   const wrapRef = useRef<HTMLDivElement>(null);
   const tileRef = useRef<HTMLCanvasElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
@@ -342,6 +492,10 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
   const gestureRef = useRef<Gesture | null>(null);
   /** Uncommitted edit kept local so dragging never round-trips through React. */
   const liveRef = useRef<{ id: string; patch: Partial<Annotation> } | null>(null);
+  /** Multi-click drafting state for polygon / polyline / angle. */
+  const multiRef = useRef<MultiDraft | null>(null);
+  const hoverIdRef = useRef<string | null>(null);
+  const activeInk = activeColor || color;
   const inflight = useRef(new Map<string, number>());
   /**
    * Cells the backend confirmed it does not have, per `slide|level`. Without
@@ -353,52 +507,34 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
   const hoverRef = useRef({ x: 0, y: 0 });
   const levelRef = useRef(0);
   const lastEmit = useRef(0);
-  /** seam map cache keyed by "level|rev" so the draw loop does not re-sort */
-  const seamRef = useRef(new Map<string, SeamMap>());
-  const seamRevRef = useRef(0);
   const onStatusRef = useRef(onStatus);
   onStatusRef.current = onStatus;
   const onViewRef = useRef(onView);
   onViewRef.current = onView;
   const onTileErrorRef = useRef(onTileError);
   onTileErrorRef.current = onTileError;
-  /** boundary the pointer is currently snapped to (seam-pick mode) */
-  const seamHoverRef = useRef<{ axis: "row" | "col"; index: number; at: number } | null>(null);
-  /** in-flight seam-pick gesture: a press may become a strike along the seam */
-  const seamDragRef = useRef<{ axis: "row" | "col"; index: number; x: number; y: number; moved: boolean } | null>(null);
+  const previewRef = useRef(previewCells);
+  previewRef.current = previewCells;
   const [markArm, setMarkArm] = useState(false);
+
+  // Live GPU display adjustments: CSS filters on the tile canvas only, plus an
+  // SVG gamma primitive (CSS filter has no gamma()). The id is sanitised so it
+  // is always safe inside `url(#...)`.
+  const adj = adjustments ?? DEFAULT_ADJUSTMENTS;
+  const gammaFilterId = `adj-gamma-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const adjNeutral = isNeutralAdjustments(adj);
+  const gammaValue = Number.isFinite(adj.gamma) && adj.gamma > 0 ? adj.gamma : 1;
+  const tileFilter = adjNeutral
+    ? "none"
+    : `brightness(${adj.brightness}%) contrast(${adj.contrast}%) saturate(${adj.saturation}%)${
+        Math.abs(gammaValue - 1) > 1e-6 ? ` url(#${gammaFilterId})` : ""
+      }`;
+  const adjRef = useRef(adj);
+  adjRef.current = adj;
 
   const markDirty = useCallback(() => {
     dirtyRef.current = true;
   }, []);
-
-  useEffect(() => {
-    // The correction changes the tile pitch, so keeping tx/ty would make the
-    // image jump when a measurement lands.  Anchor the content point at the
-    // middle of the viewport instead.
-    const vp = vpRef.current;
-    const { w, h } = sizeRef.current;
-    const k = levelRef.current;
-    const step = 1 << k;
-    const s = vp.scale * step;
-    let centre: { x: number; y: number } | null = null;
-    if (s > 0 && w > 0 && h > 0) {
-      const old = seamRef.current.get(`${k}|${seamRevRef.current}`);
-      centre = old
-        ? old.fromCorrected((w / 2 - vp.tx) / s, (h / 2 - vp.ty) / s)
-        : { x: ((w / 2 - vp.tx) / s) * step, y: ((h / 2 - vp.ty) / s) * step };
-    }
-    seamRevRef.current += 1;
-    seamRef.current.clear();
-    if (centre && s > 0 && w > 0 && h > 0) {
-      const c = seamMapFor(k).toCorrected(centre.x, centre.y);
-      vpRef.current = { ...vp, tx: w / 2 - c.x * s, ty: h / 2 - c.y * s };
-      onViewRef.current(vpRef.current, sizeRef.current);
-    }
-    dirtyRef.current = true;
-    // seamMapFor closes over this table; it is re-read on every change of it
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [seamTable]);
 
   const effective = useCallback((a: Annotation): Annotation => {
     const live = liveRef.current;
@@ -407,60 +543,6 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
 
   /* ---------------------------------------------------------------- render */
 
-  /** Seam map for a level, cached until the table or the canvas size changes. */
-  const seamMapFor = useCallback(
-    (k: number) => {
-      const step = 1 << k;
-      const nCols = Math.ceil(canvasW / (tileW * step)) + 2;
-      const nRows = Math.ceil(canvasH / (tileH * step)) + 2;
-      const key = `${k}|${seamRevRef.current}`;
-      let m = seamRef.current.get(key);
-      if (!m) {
-        m = new SeamMap(seamTable ?? null, step, nCols, nRows, tileW, tileH);
-        seamRef.current.set(key, m);
-      }
-      return m;
-    },
-    [canvasW, canvasH, seamTable, tileH, tileW],
-  );
-
-  /** Nearest tile boundary to a screen point, within `pad` px. */
-  const nearestBoundary = useCallback(
-    (px: number, py: number, pad = 26) => {
-      const vp = vpDraw.current;
-      const seam = vp.seam;
-      const step = 1 << levelRef.current;
-      const s = vp.scale * step;
-      if (!(s > 0)) return null;
-      const cx = (px - vp.tx) / s;
-      const cy = (py - vp.ty) / s;
-      const gx = seam ? seam.indexAtX(cx) : Math.floor(cx / tileW);
-      const gy = seam ? seam.indexAtY(cy) : Math.floor(cy / tileH);
-      const offX = (i: number) => (seam ? seam.offX(i) : i * tileW);
-      const offY = (i: number) => (seam ? seam.offY(i) : i * tileH);
-      const best = { d: pad + 1, hit: null as null | { axis: "row" | "col"; index: number; at: number } };
-      for (const [i, key] of [
-        [gx, gx - 1],
-        [gx + 1, gx],
-      ] as const) {
-        if (key < 0) continue;
-        const x = vp.tx + offX(i) * s;
-        const d = Math.abs(x - px);
-        if (d < best.d) best.d = d, (best.hit = { axis: "col", index: key, at: x });
-      }
-      for (const [i, key] of [
-        [gy, gy - 1],
-        [gy + 1, gy],
-      ] as const) {
-        if (key < 0) continue;
-        const y = vp.ty + offY(i) * s;
-        const d = Math.abs(y - py);
-        if (d < best.d) best.d = d, (best.hit = { axis: "row", index: key, at: y });
-      }
-      return best.hit;
-    },
-    [],
-  );
 
   const draw = useCallback(() => {
     const tile = tileRef.current;
@@ -490,105 +572,91 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     const labelBg = cssVar("--viewer-label-bg", "rgba(14,14,16,.86)");
     const labelBorder = cssVar("--viewer-label-border", "rgba(255,255,255,.12)");
 
-    const k = pickLevel(levels, vpRaw.scale, levelBias);
+    const level = pickLevelForScale(levels, vpRaw.scale, levelBias);
+    const k = level.level;
     levelRef.current = k;
-    const step = 1 << k;
-    const s = vpRaw.scale * step; // screen px per level-k px
-    const ox = Math.round(vpRaw.tx * dpr) / dpr;
-    const oy = Math.round(vpRaw.ty * dpr) / dpr;
-    // Tile positions come from the scan's own content pitch: normally
-    // 303x253, but where the scanner duplicated content the row/column is
-    // shorter, and drawing it at the nominal pitch would show that band
-    // twice.  Boundaries are snapped to whole device pixels, so neighbouring
-    // tiles share an edge exactly - no gaps, no cumulative drift.
-    const seam = seamMapFor(k);
-    // Overlay and hit testing go through the very same transform, so
+    const ds = levelDownsample(level);
+    const grid = visibleGrid(vpRaw, { w, h }, level, tileW, tileH, gridW, gridH, dpr);
+    const { ox, oy, s, gx0, gy0, gx1, gy1 } = grid;
+    // Overlay and hit testing go through the very same snapped transform, so
     // annotations stay glued to the pixels they annotate.
-    const vp: Viewport = { scale: vpRaw.scale, tx: ox, ty: oy, seam };
+    const vp: Viewport = { ...vpRaw, scale: vpRaw.scale, tx: ox, ty: oy };
     vpDraw.current = vp;
-    const bx = (i: number) => Math.round((ox + seam.offX(i) * s) * dpr) / dpr;
-    const by = (j: number) => Math.round((oy + seam.offY(j) * s) * dpr) / dpr;
 
-    ctx.imageSmoothingEnabled = s * dpr < 1;
+    // Unified affine tile painting: translate -> rotate -> mirror. When the
+    // angle is a multiple of 90° edges are snapped to device pixels; otherwise
+    // tiles overlap by half a pixel and stay smoothed to avoid hairline cracks.
+    const angleDeg = normalizeAngle(vpRaw.angle ?? 0);
+    const rad = (angleDeg * Math.PI) / 180;
+    const fx = vpRaw.flipX ? -1 : 1;
+    const fy = vpRaw.flipY ? -1 : 1;
+    const aligned = Math.abs(angleDeg - Math.round(angleDeg / 90) * 90) < 1e-9;
+    const fineSmoothing = s * dpr < 1;
+    ctx.imageSmoothingEnabled = aligned ? fineSmoothing : true;
     ctx.imageSmoothingQuality = "high";
 
-    const gx0 = Math.max(0, seam.indexAtX((0 - ox) / s) - 1);
-    const gy0 = Math.max(0, seam.indexAtY((0 - oy) / s) - 1);
-    const gx1 = seam.indexAtX((w - ox) / s) + 1;
-    const gy1 = seam.indexAtY((h - oy) / s) + 1;
+    const begin = (v: number) => (aligned ? Math.round(v * dpr) / dpr : v);
+    const end = (v: number) => (aligned ? Math.round(v * dpr) / dpr : v + 0.5);
+    const span = (a: number, b: number) => Math.max(1 / dpr, end(b) - begin(a));
+
+    const coarserLevels = levels
+      .filter((l) => levelDownsample(l) > ds * (1 + 1e-9))
+      .sort((a, b) => a.level - b.level);
+
+    ctx.save();
+    ctx.translate(ox, oy);
+    if (rad) ctx.rotate(rad);
+    if (fx < 0 || fy < 0) ctx.scale(fx, fy);
 
     for (let gy = gy0; gy <= gy1; gy++) {
       for (let gx = gx0; gx <= gx1; gx++) {
-        if (gx < 0 || gy < 0) continue;
-        const xs = seam.segmentsX(gx);
-        const ys = seam.segmentsY(gy);
-        if (xs.length === 0 || ys.length === 0) continue;
-        const dx = bx(gx);
-        const dy = by(gy);
-        const dw = Math.max(1 / dpr, bx(gx + 1) - dx);
-        const dh = Math.max(1 / dpr, by(gy + 1) - dy);
-        if (dx > w || dy > h || dx + dw < 0 || dy + dh < 0) continue;
+        const lx = gx * tileW * s;
+        const ly = gy * tileH * s;
+        const tx0 = begin(lx);
+        const ty0 = begin(ly);
+        const fullW = span(lx, lx + tileW * s);
+        const fullH = span(ly, ly + tileH * s);
         const bmp = tileCache.get(TileCache.key(slideId, k, gx, gy));
         if (bmp) {
-          // A coarse tile can contain several camera-photo boundaries. Draw
-          // every kept run separately; one trailing crop cannot remove the
-          // duplicated bands inside the tile.
-          for (const xr of xs) {
-            const x0 = Math.round((ox + xr.d0 * s) * dpr) / dpr;
-            const x1 = Math.round((ox + xr.d1 * s) * dpr) / dpr;
-            if (x1 <= x0 || xr.s1 <= xr.s0) continue;
-            for (const yr of ys) {
-              const y0 = Math.round((oy + yr.d0 * s) * dpr) / dpr;
-              const y1 = Math.round((oy + yr.d1 * s) * dpr) / dpr;
-              if (y1 <= y0 || yr.s1 <= yr.s0) continue;
-              ctx.drawImage(
-                bmp,
-                xr.s0 - gx * tileW,
-                yr.s0 - gy * tileH,
-                xr.s1 - xr.s0,
-                yr.s1 - yr.s0,
-                x0,
-                y0,
-                x1 - x0,
-                y1 - y0,
-              );
-            }
-          }
+          // Use the bitmap's real pixel size so partial right/bottom edge
+          // tiles are never stretched to a full nominal tile.
+          const sourceW = bmp.width > 0 ? bmp.width : tileW;
+          const sourceH = bmp.height > 0 ? bmp.height : tileH;
+          const dw = span(lx, lx + sourceW * s);
+          const dh = span(ly, ly + sourceH * s);
+          ctx.drawImage(bmp, 0, 0, sourceW, sourceH, tx0, ty0, dw, dh);
           continue;
         }
-        // A coarse cached ancestor is only a transient loading fallback. The
-        // final pixels above always use the exact multi-segment geometry.
+        // A coarser cached ancestor is only a transient loading fallback.
         let drawn = false;
-        for (let d = 1; k + d <= topLevel; d++) {
-          const pk = k + d;
-          const px = gx >> d;
-          const py = gy >> d;
-          const pb = tileCache.peek(TileCache.key(slideId, pk, px, py));
-          if (pb) {
-            const qw = tileW / (1 << d);
-            const qh = tileH / (1 << d);
-            ctx.imageSmoothingEnabled = true;
-            ctx.drawImage(
-              pb,
-              (gx & ((1 << d) - 1)) * qw,
-              (gy & ((1 << d) - 1)) * qh,
-              qw,
-              qh,
-              dx,
-              dy,
-              dw,
-              dh,
-            );
-            drawn = true;
-            break;
-          }
+        for (const ancestor of coarserLevels) {
+          const ads = levelDownsample(ancestor);
+          const ratio = ds / ads;
+          const px = Math.floor((gx * tileW * ratio) / tileW);
+          const py = Math.floor((gy * tileH * ratio) / tileH);
+          const pb = tileCache.peek(TileCache.key(slideId, ancestor.level, px, py));
+          if (!pb) continue;
+          const sx = gx * tileW * ratio - px * tileW;
+          const sy = gy * tileH * ratio - py * tileH;
+          const sw = Math.min(tileW * ratio, pb.width - sx);
+          const sh = Math.min(tileH * ratio, pb.height - sy);
+          if (sw <= 0 || sh <= 0) continue;
+          const fdw = span(lx, lx + (sw / ratio) * s);
+          const fdh = span(ly, ly + (sh / ratio) * s);
+          ctx.imageSmoothingEnabled = true;
+          ctx.drawImage(pb, sx, sy, sw, sh, tx0, ty0, fdw, fdh);
+          // never leave smoothing enabled for the next sharp tile
+          ctx.imageSmoothingEnabled = aligned ? fineSmoothing : true;
+          drawn = true;
+          break;
         }
         if (!drawn) {
           ctx.fillStyle = missingColor;
-          ctx.fillRect(dx, dy, dw + 1, dh + 1);
+          ctx.fillRect(tx0, ty0, fullW + (aligned ? 1 / dpr : 0), fullH + (aligned ? 1 / dpr : 0));
         }
       }
     }
+    ctx.restore();
 
     /* ----------------------------- overlays (layer-0 coordinates) */
     const toScreen = (p: Pt) => layer0ToScreen(vp, p.x, p.y);
@@ -715,6 +783,12 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
         oc.strokeRect(box.rect.x - 4, box.rect.y - 3, box.rect.w + 8, box.rect.h + 6);
         oc.setLineDash([]);
       }
+      if (a.label) {
+        oc.font = LABEL_FONT;
+        oc.textBaseline = "alphabetic";
+        oc.fillStyle = ink;
+        oc.fillText(a.label, box.anchor.x, box.anchor.y + box.size * 1.45 + 4);
+      }
       oc.restore();
     };
 
@@ -722,8 +796,9 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     oc.lineCap = "round";
     oc.lineJoin = "round";
 
-    for (const raw of annotations) {
-      const a = effective(raw);
+    const countIdx = countIndices(annotations);
+    const drawable = allHidden ? [] : annotations.map(effective).filter((a) => !a.hidden);
+    for (const a of drawable) {
       const isSel = a.id === selectedId;
       if (a.type === "measure") {
         drawMeasure(a, isSel);
@@ -733,64 +808,43 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
         drawText(a, isSel);
         continue;
       }
-      const pts = a.points.map(toScreen);
-      oc.strokeStyle = a.color || accent;
-      oc.fillStyle = a.color || accent;
+      drawAnnotation(oc, a, {
+        toScreen,
+        mpp,
+        mode: "overlay",
+        selected: isSel,
+        hovered: hoverIdRef.current === a.id,
+        lineScale: 1,
+        accent,
+        countIndex: countIdx,
+        countTotal: countIdx.size,
+        zoom: vp.scale,
+        viewport: { w, h },
+      });
+    }
+
+    // Live auto-count preview: crisp high-contrast markers in screen pixels.
+    const preview = previewRef.current;
+    if (preview && preview.length) {
+      oc.save();
       oc.lineWidth = 1.5;
-      if (a.type === "rect" && pts.length >= 2) {
-        const [p, q] = pts;
-        oc.strokeRect(
-          Math.min(p.x, q.x),
-          Math.min(p.y, q.y),
-          Math.abs(q.x - p.x),
-          Math.abs(q.y - p.y),
-        );
-        if (isSel) {
-          oc.setLineDash([4, 3]);
-          oc.strokeRect(
-            Math.min(p.x, q.x) - 3,
-            Math.min(p.y, q.y) - 3,
-            Math.abs(q.x - p.x) + 6,
-            Math.abs(q.y - p.y) + 6,
-          );
-          oc.setLineDash([]);
-        }
-        oc.font = LABEL_FONT;
-        if (a.text) oc.fillText(a.text, Math.min(p.x, q.x), Math.min(p.y, q.y) - 5);
-      } else if (a.type === "arrow" && pts.length >= 2) {
-        const [p, q] = pts;
-        const ang = Math.atan2(q.y - p.y, q.x - p.x);
-        const hl = 9;
+      oc.strokeStyle = "rgba(255,255,255,0.95)";
+      for (const cell of preview) {
+        const p = toScreen({ x: cell.x, y: cell.y });
+        if (p.x < -12 || p.x > w + 12 || p.y < -12 || p.y > h + 12) continue;
+        const fill =
+          cell.category === "阳性"
+            ? "#ef4444"
+            : cell.category === "阴性"
+              ? "#3b82f6"
+              : "#10b981";
         oc.beginPath();
-        oc.moveTo(p.x, p.y);
-        oc.lineTo(q.x, q.y);
-        oc.moveTo(q.x, q.y);
-        oc.lineTo(q.x - hl * Math.cos(ang - 0.4), q.y - hl * Math.sin(ang - 0.4));
-        oc.moveTo(q.x, q.y);
-        oc.lineTo(q.x - hl * Math.cos(ang + 0.4), q.y - hl * Math.sin(ang + 0.4));
-        if (isSel) selectionHalo(oc);
-        oc.stroke();
-        oc.font = LABEL_FONT;
-        if (a.text) oc.fillText(a.text, q.x + 6, q.y - 6);
-      } else if (a.type === "freehand" && pts.length > 1) {
-        oc.beginPath();
-        oc.moveTo(pts[0].x, pts[0].y);
-        for (let i = 1; i < pts.length; i++) oc.lineTo(pts[i].x, pts[i].y);
-        if (isSel) selectionHalo(oc);
+        oc.arc(p.x, p.y, 4.2, 0, Math.PI * 2);
+        oc.fillStyle = fill;
+        oc.fill();
         oc.stroke();
       }
-      if (isSel && (a.type === "arrow" || a.type === "freehand")) {
-        // handles on the end points: the visible sign that the shape is selected
-        for (const q of [pts[0], pts[pts.length - 1]]) {
-          oc.fillStyle = "#ffffff";
-          oc.strokeStyle = a.color || accent;
-          oc.lineWidth = 1.5;
-          oc.beginPath();
-          oc.rect(q.x - 4.5, q.y - 4.5, 9, 9);
-          oc.fill();
-          oc.stroke();
-        }
-      }
+      oc.restore();
     }
 
     // live measurement being dragged out
@@ -809,11 +863,11 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
         true,
       );
     }
-    // live preview for rect / arrow / freehand — the shape has to be visible
-    // while the mouse is down, not only after it is released
+    // live preview for rect / ellipse / arrow / freehand — the shape has to be
+    // visible while the mouse is down, not only after it is released
     if (g?.kind === "draw" && g.pts.length) {
       const pts = g.pts.map(toScreen);
-      const ink = color || accent;
+      const ink = activeInk || accent;
       oc.save();
       oc.setLineDash([5, 4]);
       oc.strokeStyle = ink;
@@ -826,6 +880,19 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
           Math.min(p.y, q.y),
           Math.abs(q.x - p.x),
           Math.abs(q.y - p.y),
+        );
+      } else if (tool === "ellipse" && pts.length >= 2) {
+        const [p, q] = pts;
+        const bx = Math.min(p.x, q.x);
+        const by = Math.min(p.y, q.y);
+        oc.ellipse(
+          bx + Math.abs(q.x - p.x) / 2,
+          by + Math.abs(q.y - p.y) / 2,
+          Math.abs(q.x - p.x) / 2,
+          Math.abs(q.y - p.y) / 2,
+          0,
+          0,
+          Math.PI * 2,
         );
       } else if (tool === "arrow" && pts.length >= 2) {
         const [p, q] = pts;
@@ -843,14 +910,157 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
       }
       oc.stroke();
       oc.restore();
+      if ((tool === "rect" || tool === "ellipse") && pts.length >= 2) {
+        const [p, q] = pts;
+        const bx = Math.min(p.x, q.x);
+        const by = Math.min(p.y, q.y);
+        const summary = annotationMetrics(
+          {
+            id: "__draft",
+            type: tool,
+            points: g.pts,
+            color: ink,
+            slide: slideId,
+            level: levelRef.current,
+          },
+          mpp,
+        ).summary;
+        if (summary) drawBadge(oc, summary, bx, by - 24, ink, 1);
+      }
+    }
+
+    // multi-click drafts: polygon / polyline / angle
+    const m = multiRef.current;
+    if (m && m.pts.length) {
+      const sp = m.pts.map(toScreen);
+      const cur = toScreen(m.cursor);
+      const ink = activeInk || accent;
+      oc.save();
+      oc.strokeStyle = ink;
+      oc.fillStyle = ink;
+      oc.lineWidth = 1.6;
+      oc.lineCap = "round";
+      oc.lineJoin = "round";
+      const dot = (p: Pt) => {
+        oc.beginPath();
+        oc.arc(p.x, p.y, 3.4, 0, Math.PI * 2);
+        oc.fillStyle = "#ffffff";
+        oc.fill();
+        oc.strokeStyle = ink;
+        oc.lineWidth = 1.4;
+        oc.stroke();
+      };
+      if (m.kind === "polygon" || m.kind === "polyline") {
+        oc.strokeStyle = ink;
+        oc.beginPath();
+        oc.moveTo(sp[0].x, sp[0].y);
+        for (let i = 1; i < sp.length; i++) oc.lineTo(sp[i].x, sp[i].y);
+        oc.stroke();
+        oc.setLineDash([5, 4]);
+        oc.beginPath();
+        oc.moveTo(sp[sp.length - 1].x, sp[sp.length - 1].y);
+        oc.lineTo(cur.x, cur.y);
+        if (m.kind === "polygon" && sp.length >= 2) oc.lineTo(sp[0].x, sp[0].y);
+        oc.stroke();
+        oc.setLineDash([]);
+        for (const p of sp) dot(p);
+        if (m.kind === "polygon") {
+          if (sp.length >= 2) {
+            const summary = annotationMetrics(
+              {
+                id: "__draft",
+                type: "polygon",
+                points: [...m.pts, m.cursor],
+                color: ink,
+                slide: slideId,
+                level: levelRef.current,
+              },
+              mpp,
+            ).summary;
+            let minX = Infinity;
+            let maxY = -Infinity;
+            for (const p of sp) {
+              if (p.x < minX) minX = p.x;
+              if (p.y > maxY) maxY = p.y;
+            }
+            if (summary) drawBadge(oc, summary, minX, maxY + 14, ink, 1);
+          }
+        } else {
+          const summary = annotationMetrics(
+            {
+              id: "__draft",
+              type: "polyline",
+              points: [...m.pts, m.cursor],
+              color: ink,
+              slide: slideId,
+              level: levelRef.current,
+            },
+            mpp,
+          ).summary;
+          if (summary) drawBadge(oc, summary, cur.x + 10, cur.y + 10, ink, 1);
+        }
+        // closing hint on the first vertex
+        if (m.kind === "polygon" && sp.length >= 3) {
+          oc.beginPath();
+          oc.arc(sp[0].x, sp[0].y, 9, 0, Math.PI * 2);
+          oc.strokeStyle = ink;
+          oc.lineWidth = 1;
+          oc.stroke();
+        }
+      } else if (m.kind === "angle") {
+        oc.setLineDash([5, 4]);
+        if (sp.length === 1) {
+          oc.beginPath();
+          oc.moveTo(sp[0].x, sp[0].y);
+          oc.lineTo(cur.x, cur.y);
+          oc.stroke();
+        } else {
+          oc.beginPath();
+          oc.moveTo(sp[0].x, sp[0].y);
+          oc.lineTo(sp[1].x, sp[1].y);
+          oc.lineTo(cur.x, cur.y);
+          oc.stroke();
+        }
+        oc.setLineDash([]);
+        for (const p of sp) dot(p);
+        if (sp.length >= 2) {
+          const pv = sp[1];
+          const a1 = Math.atan2(sp[0].y - pv.y, sp[0].x - pv.x);
+          const a2 = Math.atan2(cur.y - pv.y, cur.x - pv.x);
+          let d = a2 - a1;
+          while (d > Math.PI) d -= Math.PI * 2;
+          while (d < -Math.PI) d += Math.PI * 2;
+          const r = 26;
+          if (Math.abs(d) > 1e-4) {
+            oc.beginPath();
+            oc.arc(pv.x, pv.y, r, a1, a1 + d, d < 0);
+            oc.strokeStyle = ink;
+            oc.lineWidth = 1.4;
+            oc.stroke();
+          }
+          const deg = formatAngle(angleDegrees(m.pts[0], m.pts[1], m.cursor));
+          const mid = a1 + d / 2;
+          drawBadge(
+            oc,
+            deg,
+            pv.x + Math.cos(mid) * (r + 22),
+            pv.y + Math.sin(mid) * (r + 22) - 9,
+            ink,
+            1,
+            "center",
+          );
+        }
+      }
+      oc.restore();
     }
 
     /* ------------------------- floating toolbar anchored to the selection */
     const tb = toolbarRef.current;
     if (tb) {
       const target = selectedId ? annotations.find((a) => a.id === selectedId) : null;
+      const targetVisible = !!target && !allHidden && !target.hidden;
       let box: Rect | null = null;
-      if (target) {
+      if (target && targetVisible) {
         const t = effective(target);
         if (t.type === "measure" && t.points.length >= 2) {
           box = measureLabel(oc, vp, t.points, mpp, t.labelOff).rect;
@@ -883,42 +1093,23 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
         tb.style.visibility = "visible";
       }
     }
-    // seam-pick: show which boundary the pointer has snapped to
-    const sh = seamPick ? seamHoverRef.current : null;
-    if (sh) {
-      oc.save();
-      oc.strokeStyle = accent;
-      oc.lineWidth = 2;
-      oc.setLineDash([7, 5]);
-      oc.beginPath();
-      if (sh.axis === "col") {
-        const x = Math.round(sh.at) + 0.5;
-        oc.moveTo(x, -1);
-        oc.lineTo(x, h + 1);
-      } else {
-        const y = Math.round(sh.at) + 0.5;
-        oc.moveTo(-1, y);
-        oc.lineTo(w + 1, y);
-      }
-      oc.stroke();
-      oc.restore();
-    }
-
     oc.restore();
-  }, [annotations, color, effective, levelBias, levels, mpp, seamMapFor, seamPick, selectedId, slideId, tileH, tileW, tool]);
+  }, [activeInk, allHidden, annotations, color, effective, gridH, gridW, levelBias, levels, mpp, selectedId, slideId, tileH, tileW, tool]);
 
   /* --------------------------------------------------------------- fetching */
 
   const ensure = useCallback(
     (k: number, gx0: number, gy0: number, gx1: number, gy1: number): Promise<void> => {
-      if (!levels.includes(k)) return Promise.resolve();
+      const level = levels.find((l) => l.level === k);
+      if (!level) return Promise.resolve();
+      const { gw, gh } = gridOfLevel(level, tileW, tileH, gridW, gridH);
       // Coarse overview levels legitimately extend past the level-0 canvas
       // (they carry the slide background), so only clamp to the grid and to
       // non-negative coordinates.
-      const a = Math.max(0, Math.min(gx0, gridW - 1));
-      const b = Math.max(0, Math.min(gy0, gridH - 1));
-      const c = Math.max(0, Math.min(gx1, gridW - 1));
-      const d = Math.max(0, Math.min(gy1, gridH - 1));
+      const a = Math.max(0, Math.min(gx0, gw - 1));
+      const b = Math.max(0, Math.min(gy0, gh - 1));
+      const c = Math.max(0, Math.min(gx1, gw - 1));
+      const d = Math.max(0, Math.min(gy1, gh - 1));
       if (c < a || d < b) return Promise.resolve();
       const absentKey = `${slideId}|${k}`;
       let known = absentRef.current.get(absentKey);
@@ -941,54 +1132,64 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
       if (prev && now - prev < 4000) return Promise.resolve();
       inflight.current.set(tag, now);
       const knownCells = known;
-      // One batch returns at most 600 tiles (backend cap). A large viewport
-      // that is finely supersampled asks for more than that, so sweep it in
-      // strips that cannot reach the cap: everything past the cap would
-      // otherwise be taken for "no such tile" and never be requested again.
-      const rowsPerBatch = Math.max(1, Math.floor(400 / (c - a + 1)));
+      // Backend caps a single batch at 256 tiles / 12 MiB. Keep each strip
+      // well below both caps so a batch is never truncated mid-viewport.
+      const MAX_STRIP_TILES = 128;
+      const cols = c - a + 1;
+      const rowsPerBatch = Math.max(1, Math.floor(MAX_STRIP_TILES / cols));
+      const colsPerBatch = cols > MAX_STRIP_TILES ? MAX_STRIP_TILES : cols;
       const run = async () => {
         for (let y0 = b; y0 <= d; y0 += rowsPerBatch) {
           const y1 = Math.min(y0 + rowsPerBatch - 1, d);
-          const list = await getTiles(slideId, k, a, y0, c, y1);
-          await Promise.all(
-            list.map((t) => tileCache.put(TileCache.key(slideId, k, t.x, t.y), t.data)),
-          );
-          // Anything this strip asked for and did not get back does not exist
-          // at this level; remember it so the loop stops polling an empty region.
-          const got = new Set(list.map((t) => `${t.x},${t.y}`));
-          for (let y = y0; y <= y1; y++) {
-            for (let x = a; x <= c; x++) {
-              const cell = `${x},${y}`;
-              if (!got.has(cell)) knownCells.add(cell);
+          for (let x0 = a; x0 <= c; x0 += colsPerBatch) {
+            const x1 = Math.min(x0 + colsPerBatch - 1, c);
+            const list = await getTiles(slideId, k, x0, y0, x1, y1);
+            await Promise.all(
+              list.map((t) => tileCache.put(TileCache.key(slideId, k, t.x, t.y), t.data)),
+            );
+            // Only mark missing cells absent when the batch was clearly not
+            // truncated by the backend cap (256 tiles).
+            if (list.length < 256) {
+              const got = new Set(list.map((t) => `${t.x},${t.y}`));
+              for (let y = y0; y <= y1; y++) {
+                for (let x = x0; x <= x1; x++) {
+                  const cell = `${x},${y}`;
+                  if (!got.has(cell)) knownCells.add(cell);
+                }
+              }
             }
+            if (list.length) markDirty();
           }
-          if (list.length) markDirty();
         }
       };
       return run()
         .catch((e) => onTileErrorRef.current?.(String(e)))
         .finally(() => inflight.current.delete(tag));
     },
-    [gridH, gridW, levels, markDirty, slideId],
+    [gridH, gridW, levels, markDirty, slideId, tileH, tileW],
   );
 
   const scheduleFetch = useCallback(() => {
     const now = performance.now();
     if (now - lastFetch.current < 40) return;
     lastFetch.current = now;
-    const { w, h } = sizeRef.current;
+    const size = sizeRef.current;
     const vp = vpRef.current;
-    const k = pickLevel(levels, vp.scale, levelBias);
-    const step = 1 << k;
-    const s = vp.scale * step;
-    const gx0 = Math.floor((0 - vp.tx) / (tileW * s)) - 2;
-    const gy0 = Math.floor((0 - vp.ty) / (tileH * s)) - 2;
-    const gx1 = Math.ceil((w - vp.tx) / (tileW * s)) + 2;
-    const gy1 = Math.ceil((h - vp.ty) / (tileH * s)) + 2;
-    ensure(k, gx0, gy0, gx1, gy1);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const level = pickLevelForScale(levels, vp.scale, levelBias);
+    const grid = visibleGrid(vp, size, level, tileW, tileH, gridW, gridH, dpr);
+    ensure(level.level, grid.gx0, grid.gy0, grid.gx1, grid.gy1);
     // keep a coarser level hot: it is the fallback while zooming
-    if (k < topLevel) ensure(Math.min(k + 2, topLevel), gx0 >> 2, gy0 >> 2, gx1 >> 2, gy1 >> 2);
-  }, [ensure, levelBias, levels, tileH, tileW, topLevel]);
+    const ds = levelDownsample(level);
+    const coarser = levels
+      .filter((l) => levelDownsample(l) > ds * (1.5 - 1e-9))
+      .sort((a, b) => a.level - b.level);
+    const warm = coarser[Math.min(1, coarser.length - 1)];
+    if (warm) {
+      const warmGrid = visibleGrid(vp, size, warm, tileW, tileH, gridW, gridH, dpr);
+      ensure(warm.level, warmGrid.gx0, warmGrid.gy0, warmGrid.gx1, warmGrid.gy1);
+    }
+  }, [ensure, gridH, gridW, levelBias, levels, tileH, tileW]);
 
   /* ---------------------------------------------------------------- loop */
 
@@ -1059,16 +1260,20 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
       if (!initRef.current) {
         initRef.current = true;
         fitNow();
-        // coarse pass first: whole slide at the lowest resolution
-        const deep = 1 << topLevel;
-        ensure(topLevel, 0, 0, Math.ceil(canvasW / (tileW * deep)), Math.ceil(canvasH / (tileH * deep)));
+        // coarse pass first: the visible part of the coarsest level
+        const top = levels.find((l) => l.level === topLevel);
+        if (top) {
+          const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+          const g = visibleGrid(vpRef.current, sizeRef.current, top, tileW, tileH, gridW, gridH, dpr);
+          ensure(top.level, g.gx0, g.gy0, g.gx1, g.gy1);
+        }
       }
       markDirty();
     });
     ro.observe(el);
     return () => ro.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [canvasW, canvasH, ensure, tileH, tileW, topLevel]);
+  }, [canvasW, canvasH, ensure, gridH, gridW, levels, tileH, tileW, topLevel]);
 
   const fitNow = useCallback(() => {
     const { w, h } = sizeRef.current;
@@ -1079,6 +1284,9 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
       scale: sc,
       tx: w / 2 - (r.x + r.w / 2) * sc,
       ty: h / 2 - (r.y + r.h / 2) * sc,
+      angle: 0,
+      flipX: false,
+      flipY: false,
     };
     markDirty();
   }, [bbox, markDirty]);
@@ -1097,15 +1305,23 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
       },
       actualSize: () => {
         const { w, h } = sizeRef.current;
-        const cx = (w / 2 - vpRef.current.tx) / vpRef.current.scale;
-        const cy = (h / 2 - vpRef.current.ty) / vpRef.current.scale;
-        const sc = 1;
-        vpRef.current = { scale: sc, tx: w / 2 - cx * sc, ty: h / 2 - cy * sc };
+        const cur = vpRef.current;
+        const c = screenToLayer0(cur, w / 2, h / 2);
+        const next: Viewport = { ...cur, scale: 1 };
+        vpRef.current = { ...next, ...centerOn(next, c, w, h) };
         markDirty();
       },
       zoomBy: (factor: number) => {
         const { w, h } = sizeRef.current;
         vpRef.current = zoomAt(vpRef.current, w / 2, h / 2, factor, minScale(), 8);
+        markDirty();
+      },
+      zoomToScale: (scale: number) => {
+        const { w, h } = sizeRef.current;
+        const target = clamp(scale, minScale(), 8);
+        const cur = vpRef.current;
+        if (!(cur.scale > 0)) return;
+        vpRef.current = zoomAt(cur, w / 2, h / 2, target / cur.scale, minScale(), 8);
         markDirty();
       },
       setViewport: (vp: Viewport) => {
@@ -1118,102 +1334,155 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
         const { w, h } = sizeRef.current;
         return screenToLayer0(vpDraw.current, w / 2, h / 2);
       },
-      setCenter: (p, scale) => {
+      setCenter: (p, scale, angle) => {
         const { w, h } = sizeRef.current;
-        // Place a layer-0 point through the geometry of the level this scale
-        // is drawn at, so the content point stays put when the stitch table
-        // arrives and the grid is remapped.
-        const probe = seamMapFor(pickLevel(levels, scale, levelBias));
-        const c = layer0ToScreen({ scale, tx: 0, ty: 0, seam: probe }, p.x, p.y);
-        vpRef.current = { scale, tx: w / 2 - c.x, ty: h / 2 - c.y };
+        const cur = vpRef.current;
+        const next: Viewport = {
+          ...cur,
+          scale,
+          angle: angle !== undefined ? normalizeAngle(angle) : cur.angle,
+        };
+        vpRef.current = { ...next, ...centerOn(next, p, w, h) };
+        markDirty();
+      },
+      rotateBy: (deg) => {
+        const { w, h } = sizeRef.current;
+        const cur = vpRef.current;
+        vpRef.current = rotateAround(cur, w / 2, h / 2, (cur.angle ?? 0) + deg);
+        markDirty();
+      },
+      setAngle: (deg) => {
+        const { w, h } = sizeRef.current;
+        vpRef.current = rotateAround(vpRef.current, w / 2, h / 2, deg);
+        markDirty();
+      },
+      flip: (axis) => {
+        const { w, h } = sizeRef.current;
+        vpRef.current = flipAround(vpRef.current, w / 2, h / 2, axis);
+        markDirty();
+      },
+      resetTransform: () => {
+        const { w, h } = sizeRef.current;
+        const cur = vpRef.current;
+        const c = screenToLayer0(cur, w / 2, h / 2);
+        const next: Viewport = { ...cur, angle: 0, flipX: false, flipY: false };
+        vpRef.current = { ...next, ...centerOn(next, c, w, h) };
         markDirty();
       },
       cancel: () => {
         gestureRef.current = null;
         liveRef.current = null;
+        multiRef.current = null;
         setMarkArm(false);
         markDirty();
       },
-      exportImage: async (rect, targetLevel) => {
+      exportImage: async (options) => {
         const vp = vpRef.current;
         const size = sizeRef.current;
-        const k = targetLevel ?? pickLevel(levels, vp.scale, levelBias);
-        const r = rect ?? visibleLayer0(vp, size.w, size.h);
-        const step = 1 << k;
-        // export in the same (corrected) geometry the screen uses
-        const seam = seamMapFor(k);
-        const c0 = seam.toCorrected(r.x, r.y);
-        const c1 = seam.toCorrected(r.x + r.w, r.y + r.h);
-        const w = Math.max(1, Math.round(c1.x - c0.x));
-        const h = Math.max(1, Math.round(c1.y - c0.y));
-        const gx0 = Math.max(0, seam.indexAtX(c0.x));
-        const gy0 = Math.max(0, seam.indexAtY(c0.y));
-        const gx1 = seam.indexAtX(c1.x);
-        const gy1 = seam.indexAtY(c1.y);
-        // get_tiles caps a batch at 600 tiles, so sweep the region in chunks
-        // that stay under it; ensure() resolves once its batch has landed.
-        const CHUNK_ROWS = 400;
-        for (let by = gy0; by <= gy1; by += CHUNK_ROWS) {
-          const yEnd = Math.min(by + CHUNK_ROWS - 1, gy1);
-          const rows = yEnd - by + 1;
-          const perBatch = Math.max(1, Math.floor(580 / rows));
-          for (let bx = gx0; bx <= gx1; bx += perBatch) {
-            await ensure(k, bx, by, Math.min(bx + perBatch - 1, gx1), yEnd);
-          }
+        const chosen =
+          options?.targetLevel !== undefined
+            ? levels.find((l) => l.level === options.targetLevel)
+            : undefined;
+        const level = chosen ?? pickLevelForScale(levels, vp.scale, levelBias);
+        const ds = levelDownsample(level);
+        const r = options?.rect ?? visibleLayer0(vp, size.w, size.h);
+        if (!(r.w > 0) || !(r.h > 0) || !(ds > 0)) return null;
+        let lx = Math.max(0, Math.round(r.x / ds));
+        let ly = Math.max(0, Math.round(r.y / ds));
+        let reqW = Math.max(1, Math.round(r.w / ds));
+        let reqH = Math.max(1, Math.round(r.h / ds));
+        if (level.width > 0) {
+          lx = Math.min(lx, Math.max(0, level.width - 1));
+          reqW = Math.max(1, Math.min(reqW, level.width - lx));
         }
-        // Wait until every tile is cached (or give up after 8 s) so the
-        // export never ships white gaps.
-        const deadline = performance.now() + 8000;
-        const knownExport = absentRef.current.get(`${slideId}|${k}`) ?? new Set<string>();
-        for (;;) {
-          let missing = 0;
-          for (let gy = gy0; gy <= gy1 && missing === 0; gy++) {
-            for (let gx = gx0; gx <= gx1; gx++) {
-              if (knownExport.has(`${gx},${gy}`)) continue;
-              if (!tileCache.peek(TileCache.key(slideId, k, gx, gy))) {
-                missing++;
-                break;
-              }
-            }
-          }
-          if (missing === 0 || performance.now() > deadline) break;
-          await new Promise((res) => setTimeout(res, 120));
+        if (level.height > 0) {
+          ly = Math.min(ly, Math.max(0, level.height - 1));
+          reqH = Math.max(1, Math.min(reqH, level.height - ly));
         }
+        // Keep the backend response comfortably under the 25 megapixel cap.
+        if (reqW * reqH > 25_000_000) return null;
+        // OpenSlide read_region always expects (x0, y0) in LEVEL-0 coordinates.
+        const x0 = Math.round(lx * ds);
+        const y0 = Math.round(ly * ds);
+        const frame = await readRegion(slideId, level.level, x0, y0, reqW, reqH);
+        if (!frame) return null;
+        const { w, h, px } = frame;
         const cv = document.createElement("canvas");
         cv.width = w;
         cv.height = h;
-        const cx = cv.getContext("2d")!;
-        cx.fillStyle = "#ffffff";
-        cx.fillRect(0, 0, w, h);
-        cx.imageSmoothingEnabled = false;
-        for (let gy = gy0; gy <= gy1; gy++) {
-          for (let gx = gx0; gx <= gx1; gx++) {
-            const bmp = tileCache.peek(TileCache.key(slideId, k, gx, gy));
-            if (!bmp) continue;
-            for (const xr of seam.segmentsX(gx)) {
-              for (const yr of seam.segmentsY(gy)) {
-                const sw = xr.s1 - xr.s0;
-                const sh = yr.s1 - yr.s0;
-                if (sw <= 0 || sh <= 0) continue;
-                cx.drawImage(
-                  bmp,
-                  xr.s0 - gx * tileW,
-                  yr.s0 - gy * tileH,
-                  sw,
-                  sh,
-                  xr.d0 - c0.x,
-                  yr.d0 - c0.y,
-                  sw,
-                  sh,
-                );
-              }
-            }
+        const cx = cv.getContext("2d");
+        if (!cx) return null;
+        if (options?.format === "jpeg") {
+          cx.fillStyle = "#ffffff";
+          cx.fillRect(0, 0, w, h);
+        }
+        let outPx = px;
+        if (!isNeutralAdjustments(adjRef.current)) {
+          outPx = new Uint8ClampedArray(px);
+          applyAdjustmentsToImageData(outPx, adjRef.current);
+        }
+        cx.putImageData(new ImageData(outPx, w, h), 0, 0);
+
+        const originX = x0;
+        const originY = y0;
+        const sx = w / (reqW * ds);
+        const sy = h / (reqH * ds);
+        const toScreen = (p: Pt): Pt => ({
+          x: (p.x - originX) * sx,
+          y: (p.y - originY) * sy,
+        });
+        const lineScale = Math.max(1, Math.min(w, h) / 1400);
+        const countIdx = countIndices(annotations);
+
+        cx.save();
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        if (options?.includeOverlays !== false) {
+          for (const a of annotations) {
+            if (a.hidden) continue;
+            drawAnnotation(cx, a, {
+              toScreen,
+              mpp,
+              mode: "export",
+              lineScale,
+              accent: "#c9a227",
+              countIndex: countIdx,
+              countTotal: countIdx.size,
+              zoom: lineScale,
+              viewport: { w, h },
+            });
           }
         }
-        return new Promise((res) => cv.toBlob((b) => res(b), "image/png"));
+        if (options?.includeScaleBar !== false && mpp > 0) {
+          // Clean, uncluttered scale bar in the lower-left corner.
+          const pxPerLayer0 = sx || 1 / ds;
+          const bar = niceScaleBar(pxPerLayer0, mpp, Math.min(140, Math.max(70, w * 0.12)));
+          const pad = Math.max(14, Math.round(Math.min(w, h) * 0.025));
+          const barY = h - pad;
+          const barX = pad;
+          const barThick = Math.max(4, Math.round(6 * lineScale));
+          const text = formatUm(bar.um);
+          cx.font = `600 ${Math.max(12, Math.round(13 * lineScale))}px Inter, system-ui, sans-serif`;
+          const tw = cx.measureText(text).width;
+          const plateW = Math.max(bar.px, tw) + 16;
+          cx.fillStyle = "rgba(14,14,16,.72)";
+          roundRect(cx, barX - 8, barY - barThick - 24, plateW, barThick + 34, 5);
+          cx.fill();
+          cx.fillStyle = "#ffffff";
+          cx.fillRect(barX, barY - barThick, bar.px, barThick);
+          cx.fillStyle = "rgba(0,0,0,.65)";
+          cx.fillRect(barX, barY - barThick + barThick / 2, bar.px, Math.max(1, barThick / 2));
+          cx.fillStyle = "#ffffff";
+          cx.textBaseline = "alphabetic";
+          cx.fillText(text, barX, barY - barThick - 7);
+        }
+        cx.restore();
+
+        const mime = options?.format === "jpeg" ? "image/jpeg" : "image/png";
+        return new Promise((res) => cv.toBlob((b) => res(b), mime, 0.92));
       },
     }),
-    [ensure, fitNow, levelBias, levels, markDirty, minScale, scheduleFetch, seamMapFor, slideId, tileH, tileW],
+    [adj, annotations, fitNow, levelBias, levels, markDirty, minScale, mpp, scheduleFetch, slideId],
   );
 
   /* --------------------------------------------------------------- pointer */
@@ -1229,22 +1498,31 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
       const oc = overlayRef.current?.getContext("2d");
       if (!oc) return null;
       const vp = vpDraw.current;
+      const visible = (a: Annotation) => !allHidden && !a.hidden;
       const sel = selectedId ? annotations.find((a) => a.id === selectedId) : null;
-      // the selection exposes extra affordances: label drag + endpoint handles
+      // the selection exposes extra affordances: control handles, label drag
       if (sel) {
         const a = effective(sel);
-        if (a.type === "measure" && a.points.length >= 2) {
-          const box = measureLabel(oc, vp, a.points, mpp, a.labelOff);
-          if (inRect(p, box.rect, 4)) return { kind: "label", id: a.id };
-          const p0 = layer0ToScreen(vp, a.points[0].x, a.points[0].y);
-          const p1 = layer0ToScreen(vp, a.points[1].x, a.points[1].y);
-          if (dist(p, p0) <= 8) return { kind: "end", id: a.id, which: 0 };
-          if (dist(p, p1) <= 8) return { kind: "end", id: a.id, which: 1 };
+        if (visible(a)) {
+          const hp = annotationHandlePoints(a);
+          if (hp) {
+            for (let i = 0; i < hp.length; i++) {
+              const s = layer0ToScreen(vp, hp[i].x, hp[i].y);
+              if (dist(p, s) <= 8) return { kind: "handle", id: a.id, index: i };
+            }
+          }
+          if (a.type === "measure" && a.points.length >= 2) {
+            const box = measureLabel(oc, vp, a.points, mpp, a.labelOff);
+            if (inRect(p, box.rect, 4)) return { kind: "label", id: a.id };
+          }
+          if (a.type !== "measure" && a.type !== "text" && shapeHit(p, a, vp, true)) {
+            return { kind: "shape", id: a.id };
+          }
         }
-        if (isShape(a.type) && shapeHit(p, a, vp, true)) return { kind: "shape", id: a.id };
       }
       for (let i = annotations.length - 1; i >= 0; i--) {
         const a = effective(annotations[i]);
+        if (!visible(a)) continue;
         if (a.type === "measure" && a.points.length >= 2) {
           const box = measureLabel(oc, vp, a.points, mpp, a.labelOff);
           if (inRect(p, box.rect, 4)) return { kind: "label", id: a.id };
@@ -1257,17 +1535,64 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
           }
           const near = closestOnSeg(p, p0, p1);
           if (dist(p, near) <= 6) return { kind: "line", id: a.id, t: segT(p, p0, p1) };
-        } else if (isShape(a.type) && shapeHit(p, a, vp, false)) {
-          return { kind: "shape", id: a.id };
         } else if (a.type === "text" && a.points.length && (a.text ?? "").trim()) {
           const box = textBox(oc, vp, a);
           if (inRect(p, box.rect, 3)) return { kind: "text", id: a.id };
+        } else if (a.type !== "text" && shapeHit(p, a, vp, a.id === selectedId)) {
+          return { kind: "shape", id: a.id };
         }
       }
       return null;
     },
-    [annotations, effective, mpp, selectedId],
+    [allHidden, annotations, effective, mpp, selectedId],
   );
+
+  const finishMulti = useCallback(() => {
+    const m = multiRef.current;
+    if (!m) return;
+    let pts = m.pts;
+    if (m.kind !== "angle") {
+      // drop a trailing duplicate vertex left by a double click
+      while (pts.length >= 2) {
+        const a = pts[pts.length - 1];
+        const b = pts[pts.length - 2];
+        const sa = layer0ToScreen(vpDraw.current, a.x, a.y);
+        const sb = layer0ToScreen(vpDraw.current, b.x, b.y);
+        if (Math.hypot(sa.x - sb.x, sa.y - sb.y) <= 6) pts = pts.slice(0, -1);
+        else break;
+      }
+    }
+    multiRef.current = null;
+    if (m.kind === "polygon" && pts.length >= 3) {
+      const made = onAddAnnotation({
+        type: "polygon",
+        points: pts,
+        color: activeInk,
+        slide: slideId,
+        level: levelRef.current,
+      });
+      if (made) onSelect(made.id);
+    } else if (m.kind === "polyline" && pts.length >= 2) {
+      const made = onAddAnnotation({
+        type: "polyline",
+        points: pts,
+        color: activeInk,
+        slide: slideId,
+        level: levelRef.current,
+      });
+      if (made) onSelect(made.id);
+    } else if (m.kind === "angle" && pts.length >= 3) {
+      const made = onAddAnnotation({
+        type: "angle",
+        points: pts.slice(0, 3),
+        color: activeInk,
+        slide: slideId,
+        level: levelRef.current,
+      });
+      if (made) onSelect(made.id);
+    }
+    markDirty();
+  }, [activeInk, markDirty, onAddAnnotation, onSelect, slideId]);
 
   // Wheel zoom must be attached natively with { passive: false }: React
   // registers wheel listeners passively at the root, so preventDefault in
@@ -1294,12 +1619,37 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     markDirty();
   }, [annotations, selectedId, markDirty]);
 
+  // Live auto-count preview changes must repaint even without touching the view.
+  useEffect(() => {
+    markDirty();
+  }, [previewCells, markDirty]);
+
   useEffect(() => {
     // the toolbar is sized by the browser; re-place it once it has a layout
     markDirty();
     const id = requestAnimationFrame(() => markDirty());
     return () => cancelAnimationFrame(id);
   }, [selectedId, markDirty]);
+
+  // Switching tools abandons an unfinished multi-click draft.
+  useEffect(() => {
+    multiRef.current = null;
+    markDirty();
+  }, [tool, markDirty]);
+
+  // Enter finishes polygon / polyline drafts.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Enter") return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+      if (!multiRef.current) return;
+      e.preventDefault();
+      finishMulti();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [finishMulti, markDirty]);
 
   const startPan = (e: React.PointerEvent, p: Pt) => {
     gestureRef.current = {
@@ -1315,19 +1665,45 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
   const onPointerDown = (e: React.PointerEvent) => {
     if (!wrapRef.current) return;
     const p = localPos(e);
-    if (seamPick && e.button === 0) {
-      // A press may be a single click or a stroke along the seam; both end in
-      // the same "mark this boundary" call, decided on release.
-      const hit = nearestBoundary(p.x, p.y);
-      seamDragRef.current = hit ? { axis: hit.axis, index: hit.index, x: p.x, y: p.y, moved: false } : null;
-      wrapRef.current?.setPointerCapture(e.pointerId);
-      return;
-    }
     const w0 = screenToLayer0(vpDraw.current, p.x, p.y);
 
     // middle / right button always pans, and so does any button while Space is held
     if (e.button === 1 || e.button === 2 || forcePan) {
       startPan(e, p);
+      return;
+    }
+
+    // the count tool drops a marker on every click, even over existing marks;
+    // it deliberately does not select the new marker so rapid counting stays unobstructed
+    if (tool === "count") {
+      if (selectedId) onSelect(null);
+      onAddAnnotation({
+        type: "count",
+        points: [w0],
+        color: countCategory?.color || activeInk,
+        category: countCategory?.name,
+        slide: slideId,
+        level: levelRef.current,
+      });
+      markDirty();
+      return;
+    }
+
+    // multi-click drafts keep receiving clicks until they finish
+    const draft = multiRef.current;
+    if (draft && (tool === "polygon" || tool === "polyline" || tool === "angle")) {
+      if (e.detail >= 2) return;
+      if (draft.kind === "polygon" && draft.pts.length >= 3) {
+        const first = layer0ToScreen(vpDraw.current, draft.pts[0].x, draft.pts[0].y);
+        if (Math.hypot(p.x - first.x, p.y - first.y) <= 10) {
+          finishMulti();
+          return;
+        }
+      }
+      draft.pts = [...draft.pts, w0];
+      draft.cursor = w0;
+      markDirty();
+      if (draft.kind === "angle" && draft.pts.length >= 3) finishMulti();
       return;
     }
 
@@ -1338,6 +1714,26 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
       // depends on which part was hit.
       if (hit.id !== selectedId) onSelect(hit.id);
       const a = effective(annotations.find((x) => x.id === hit.id)!);
+      if (hit.kind === "handle") {
+        const hp = annotationHandlePoints(a);
+        if (!hp || hit.index >= hp.length) return;
+        let opp: Pt | null = null;
+        if (a.type === "rect" || a.type === "ellipse") {
+          if (a.points.length < 2) return;
+          const corners = rectCorners(a.points[0], a.points[1]);
+          opp = corners[(hit.index + 2) % 4];
+        }
+        gestureRef.current = {
+          kind: "handle",
+          id: a.id,
+          index: hit.index,
+          from: a.points.map((q) => ({ ...q })),
+          opp,
+          moved: false,
+        };
+        wrapRef.current.setPointerCapture(e.pointerId);
+        return;
+      }
       if (hit.kind === "shape") {
         // Dragging a shape moves it; a click without a drag only selects it.
         gestureRef.current = {
@@ -1405,6 +1801,11 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
 
     // empty canvas: drop any selection and start the active tool
     if (selectedId) onSelect(null);
+    if (tool === "polygon" || tool === "polyline" || tool === "angle") {
+      multiRef.current = { kind: tool, pts: [w0], cursor: w0 };
+      markDirty();
+      return;
+    }
     if (tool === "measure") {
       gestureRef.current = { kind: "draft", a: w0, b: w0 };
       wrapRef.current.setPointerCapture(e.pointerId);
@@ -1426,19 +1827,6 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
 
   const onPointerMove = (e: React.PointerEvent) => {
     const p = localPos(e);
-    if (seamPick) {
-      const hit = nearestBoundary(p.x, p.y);
-      const drag = seamDragRef.current;
-      if (drag && Math.hypot(p.x - drag.x, p.y - drag.y) > 6) drag.moved = true;
-      const prev = seamHoverRef.current;
-      const changed =
-        !hit !== !prev || (!!hit && !!prev && (hit.axis !== prev.axis || hit.index !== prev.index));
-      seamHoverRef.current = hit;
-      if (changed) markDirty();
-      const el = wrapRef.current;
-      if (el) el.style.cursor = hit ? (hit.axis === "col" ? "col-resize" : "row-resize") : "crosshair";
-      return;
-    }
     const w0 = screenToLayer0(vpDraw.current, p.x, p.y);
     hoverRef.current = { x: Math.round(w0.x), y: Math.round(w0.y) };
     // The readout follows the pointer on a still image too, which is exactly
@@ -1450,13 +1838,29 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     const g = gestureRef.current;
 
     if (!g) {
+      const draft = multiRef.current;
+      if (draft) {
+        draft.cursor = w0;
+        const el = wrapRef.current;
+        if (el) el.style.cursor = "crosshair";
+        markDirty();
+        return;
+      }
       // hover feedback: move-able annotations advertise themselves
       const hit = hitTest(p);
+      const nextHover = hit?.id ?? null;
+      if (hoverIdRef.current !== nextHover) {
+        hoverIdRef.current = nextHover;
+        markDirty();
+      }
       const el = wrapRef.current;
       if (el) {
         el.style.cursor = markArm
           ? "crosshair"
-          : hit?.kind === "label" || hit?.kind === "text" || hit?.kind === "end"
+          : hit?.kind === "label" ||
+              hit?.kind === "text" ||
+              hit?.kind === "end" ||
+              hit?.kind === "handle"
             ? "move"
             : hit
               ? "pointer"
@@ -1502,53 +1906,40 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
       return;
     }
     if (g.kind === "move") {
-      const sc = vpDraw.current.scale || 1;
+      const start = screenToLayer0(vpDraw.current, g.x, g.y);
+      const dx = w0.x - start.x;
+      const dy = w0.y - start.y;
       liveRef.current = {
         id: g.id,
         patch: {
-          points: [
-            {
-              x: g.from.x + (p.x - g.x) / sc,
-              y: g.from.y + (p.y - g.y) / sc,
-            },
-          ],
+          points: [{ x: g.from.x + dx, y: g.from.y + dy }],
         },
       };
       markDirty();
       return;
     }
     if (g.kind === "moveshape") {
-      const sc = vpDraw.current.scale || 1;
-      const dx = (p.x - g.x) / sc;
-      const dy = (p.y - g.y) / sc;
+      const start = screenToLayer0(vpDraw.current, g.x, g.y);
+      const dx = w0.x - start.x;
+      const dy = w0.y - start.y;
       liveRef.current = {
         id: g.id,
         patch: { points: g.from.map((q) => ({ x: q.x + dx, y: q.y + dy })) },
       };
       markDirty();
+      return;
+    }
+    if (g.kind === "handle") {
+      const pts = g.opp
+        ? [g.opp, w0]
+        : g.from.map((q, i) => (i === g.index ? w0 : q));
+      g.moved = true;
+      liveRef.current = { id: g.id, patch: { points: pts } };
+      markDirty();
     }
   };
 
   const onPointerUp = (e: React.PointerEvent) => {
-    if (seamDragRef.current) {
-      const drag = seamDragRef.current;
-      seamDragRef.current = null;
-      const p = localPos(e);
-      const hit = nearestBoundary(p.x, p.y);
-      if (onSeamPick && hit) {
-        const same = hit.axis === drag.axis && hit.index === drag.index;
-        // a click marks where it landed; a stroke marks the seam it ran along
-        if (same || Math.hypot(p.x - drag.x, p.y - drag.y) <= 6) {
-          onSeamPick(hit.axis, hit.index, levelRef.current, { x: p.x, y: p.y });
-        }
-      }
-      try {
-        wrapRef.current?.releasePointerCapture(e.pointerId);
-      } catch {
-        /* the capture may already be gone */
-      }
-      return;
-    }
     const g = gestureRef.current;
     gestureRef.current = null;
     if (wrapRef.current?.hasPointerCapture(e.pointerId)) {
@@ -1567,7 +1958,7 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
         const made = onAddAnnotation({
           type: "measure",
           points: [a, b],
-          color,
+          color: activeInk,
           level: levelRef.current,
           slide: slideId,
         });
@@ -1580,15 +1971,30 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     if (g.kind === "draw") {
       const pts = g.pts;
       if (pts.length >= 2) {
-        const type = tool === "rect" ? "rect" : tool === "arrow" ? "arrow" : "freehand";
+        const type =
+          tool === "rect"
+            ? "rect"
+            : tool === "ellipse"
+              ? "ellipse"
+              : tool === "arrow"
+                ? "arrow"
+                : "freehand";
         onAddAnnotation({
           type,
           points: pts,
-          color,
+          color: activeInk,
           level: levelRef.current,
           slide: slideId,
         });
       }
+      markDirty();
+      return;
+    }
+
+    if (g.kind === "handle") {
+      const live = liveRef.current;
+      liveRef.current = null;
+      if (g.moved && live && live.id === g.id) onUpdateAnnotation(live.id, live.patch);
       markDirty();
       return;
     }
@@ -1613,6 +2019,11 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
 
   const onDoubleClick = (e: React.MouseEvent) => {
     const p = localPos(e);
+    if (multiRef.current && (tool === "polygon" || tool === "polyline")) {
+      finishMulti();
+      return;
+    }
+    if (multiRef.current && tool === "angle") return;
     const hit = hitTest(p);
     if (hit) {
       const a = annotations.find((x) => x.id === hit.id);
@@ -1625,7 +2036,8 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     markDirty();
   };
 
-  const sel = selectedId ? annotations.find((a) => a.id === selectedId) ?? null : null;
+  const selRaw = selectedId ? annotations.find((a) => a.id === selectedId) ?? null : null;
+  const sel = selRaw && !allHidden && !selRaw.hidden ? selRaw : null;
   const tbBtn =
     "inline-flex h-6 items-center justify-center gap-1 rounded px-1.5 text-[11px] transition-colors hover:bg-white/10";
 
@@ -1641,8 +2053,26 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
       onDoubleClick={onDoubleClick}
       onContextMenu={(e) => e.preventDefault()}
     >
-      <canvas ref={tileRef} />
+      <canvas ref={tileRef} style={{ filter: tileFilter }} />
       <canvas ref={overlayRef} style={{ pointerEvents: "none" }} />
+      {adjNeutral ? null : (
+        <svg
+          aria-hidden="true"
+          width="0"
+          height="0"
+          style={{ position: "absolute", width: 0, height: 0, pointerEvents: "none", overflow: "hidden" }}
+        >
+          <defs>
+            <filter id={gammaFilterId} colorInterpolationFilters="sRGB">
+              <feComponentTransfer>
+                <feFuncR type="gamma" amplitude={1} exponent={1 / gammaValue} offset={0} />
+                <feFuncG type="gamma" amplitude={1} exponent={1 / gammaValue} offset={0} />
+                <feFuncB type="gamma" amplitude={1} exponent={1 / gammaValue} offset={0} />
+              </feComponentTransfer>
+            </filter>
+          </defs>
+        </svg>
+      )}
       {sel && (
         <div
           ref={toolbarRef}
@@ -1694,37 +2124,46 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
                 A+
               </button>
               <div className="mx-0.5 h-4 w-px bg-[var(--viewer-label-border)]" />
-              {TEXT_COLORS.map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  title="文字颜色"
-                  onClick={() => onUpdateAnnotation(sel.id, { color: c })}
-                  className="h-4 w-4 rounded-full border border-black/25"
-                  style={{
-                    background: c,
-                    boxShadow:
-                      sel.color === c ? "0 0 0 2px var(--viewer-label-ink)" : undefined,
-                  }}
-                />
-              ))}
-              <div className="mx-0.5 h-4 w-px bg-[var(--viewer-label-border)]" />
             </>
           )}
-          {isShape(sel.type) && (
+          {(sel.type === "rect" || sel.type === "polygon") && onAutoCountAnnotation && (
             <>
               <button
                 type="button"
                 className={tbBtn}
-                title="给这个标注加一段备注"
-                onClick={() => onEditText(sel.id)}
+                title="对框内区域自动计数（H&E / IHC）"
+                onClick={() => onAutoCountAnnotation(sel.id)}
               >
-                <Type size={12} strokeWidth={1.8} />
-                备注
+                <ScanSearch size={12} strokeWidth={1.8} />
+                自动计数
               </button>
               <div className="mx-0.5 h-4 w-px bg-[var(--viewer-label-border)]" />
             </>
           )}
+          <button
+            type="button"
+            className={tbBtn}
+            title={sel.type === "count" ? "编辑标签" : "编辑标签 / 备注"}
+            onClick={() => onEditText(sel.id)}
+          >
+            <Type size={12} strokeWidth={1.8} />
+            {sel.type === "count" ? "标签" : "备注"}
+          </button>
+          <div className="mx-0.5 h-4 w-px bg-[var(--viewer-label-border)]" />
+          {TEXT_COLORS.map((c) => (
+            <button
+              key={c}
+              type="button"
+              title="标注颜色"
+              onClick={() => onUpdateAnnotation(sel.id, { color: c })}
+              className="h-4 w-4 rounded-full border border-black/25"
+              style={{
+                background: c,
+                boxShadow: sel.color === c ? "0 0 0 2px var(--viewer-label-ink)" : undefined,
+              }}
+            />
+          ))}
+          <div className="mx-0.5 h-4 w-px bg-[var(--viewer-label-border)]" />
           <button
             type="button"
             className={tbBtn + " text-[var(--danger)]"}

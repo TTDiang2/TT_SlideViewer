@@ -1,263 +1,475 @@
-//! A single parsed slide plus lazy access to its tile bytes.
+//! A single slide opened through OpenSlide, plus tile and thumbnail access.
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::index::{self, SlideIndex, TileRef};
+use image::imageops::FilterType;
+
+use crate::openslide::{self, OpenSlideHandle};
+
+pub const TILE_SIZE: u32 = 256;
+
+/// Serialises heavy thumbnail generation across all slides, so opening a
+/// library of slides does not spike memory and I/O all at once.
+static THUMB_GATE: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone)]
+pub struct SlideLevel {
+    pub level: u8,
+    pub width: u64,
+    pub height: u64,
+    pub downsample: f64,
+    pub cols: u32,
+    pub rows: u32,
+}
 
 pub struct Slide {
     pub id: String,
+    pub key: String,
     pub name: String,
-    pub dir: PathBuf,
-    pub index: SlideIndex,
-    files: Vec<Mutex<Option<File>>>,
+    pub path: PathBuf,
+    pub vendor: String,
+    pub mpp_x: f64,
+    pub mpp_y: f64,
+    pub objective_power: f64,
+    pub bg_color: [u8; 3],
+    pub w0: u64,
+    pub h0: u64,
+    pub bbox0: [u64; 4],
+    pub levels: Vec<SlideLevel>,
+    pub associated_images: Vec<String>,
+    pub properties: HashMap<String, String>,
+    pub size_bytes: u64,
+    handle: OpenSlideHandle,
+    thumb_cache: Mutex<HashMap<String, (u32, u32, Vec<u8>)>>,
+}
+
+pub fn strip_extended_prefix(s: &str) -> String {
+    #[cfg(windows)]
+    {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    s.to_string()
+}
+
+pub fn normalize_path_id(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_extended_prefix(&resolved.to_string_lossy())
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(rd) = fs::read_dir(dir) else { return 0 };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        match ent.metadata() {
+            Ok(m) if m.is_dir() => total = total.saturating_add(dir_size(&p)),
+            Ok(m) => total = total.saturating_add(m.len()),
+            Err(_) => {}
+        }
+    }
+    total
+}
+
+fn compute_size_bytes(path: &Path) -> u64 {
+    let own = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let is_mrxs = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("mrxs"))
+        .unwrap_or(false);
+    if is_mrxs {
+        let mut total = own;
+        if let (Some(parent), Some(stem)) = (path.parent(), path.file_stem()) {
+            let dir = parent.join(stem);
+            if dir.is_dir() {
+                total = total.saturating_add(dir_size(&dir));
+            }
+        }
+        total
+    } else {
+        own
+    }
+}
+
+fn prop<'a>(props: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    if let Some(v) = props.get(name) {
+        return Some(v.as_str());
+    }
+    props
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
+    let t = s.trim().trim_start_matches('#');
+    if t.len() != 6 || !t.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&t[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&t[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&t[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn fallback_key(name: &str, size: u64, w0: u64, h0: u64) -> String {
+    let mut h = fnv1a64(name.as_bytes());
+    for part in [size, w0, h0] {
+        h ^= fnv1a64(&part.to_le_bytes());
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn parse_positive_f64(props: &HashMap<String, String>, key: &str) -> f64 {
+    prop(props, key)
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0)
+}
+
+fn parse_bbox(props: &HashMap<String, String>, w0: u64, h0: u64) -> [u64; 4] {
+    let parse = |key: &str| -> Option<u64> {
+        prop(props, key).and_then(|v| v.trim().parse::<u64>().ok())
+    };
+    let Some(bw) = parse("openslide.bounds-width") else {
+        return [0, 0, w0, h0];
+    };
+    let Some(bh) = parse("openslide.bounds-height") else {
+        return [0, 0, w0, h0];
+    };
+    if bw == 0 || bh == 0 {
+        return [0, 0, w0, h0];
+    }
+    let bx = parse("openslide.bounds-x").unwrap_or(0).min(w0);
+    let by = parse("openslide.bounds-y").unwrap_or(0).min(h0);
+    let bw = bw.min(w0.saturating_sub(bx)).max(1);
+    let bh = bh.min(h0.saturating_sub(by)).max(1);
+    [bx, by, bw, bh]
 }
 
 impl Slide {
-    pub fn open(dir: &Path) -> Result<Slide, String> {
-        let idx = index::parse(dir)?;
-        let max_file = idx
-            .levels
-            .iter()
-            .flat_map(|l| l.tiles.iter())
-            .map(|t| t.file)
-            .max()
-            .unwrap_or(0);
-        let mut files = Vec::with_capacity(max_file as usize + 1);
-        for _ in 0..=max_file {
-            files.push(Mutex::new(None));
+    pub fn open(path: &Path) -> Result<Slide, String> {
+        let canonical = fs::canonicalize(path)
+            .map_err(|e| format!("无法访问切片 {}: {e}", path.display()))?;
+        if !canonical.is_file() {
+            return Err(format!("不是有效的切片文件: {}", path.display()));
         }
-        let name = dir
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| dir.display().to_string());
+        let id = strip_extended_prefix(&canonical.to_string_lossy());
+        let vendor = openslide::library()
+            .map(|lib| lib.detect_vendor(&canonical))
+            .unwrap_or_default();
+        let handle = OpenSlideHandle::open(&canonical)?;
+        let count = handle.level_count();
+        if count <= 0 {
+            return Err(format!("OpenSlide 没有读取到任何层级: {}", path.display()));
+        }
+        let mut levels = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Some((w, h)) = handle.level_dimensions(i) else {
+                continue;
+            };
+            let downsample = handle.level_downsample(i);
+            let cols = w.div_ceil(TILE_SIZE as u64);
+            let rows = h.div_ceil(TILE_SIZE as u64);
+            levels.push(SlideLevel {
+                level: u8::try_from(i).map_err(|_| "层级数量超出范围".to_string())?,
+                width: w,
+                height: h,
+                downsample,
+                cols: u32::try_from(cols).unwrap_or(u32::MAX),
+                rows: u32::try_from(rows).unwrap_or(u32::MAX),
+            });
+        }
+        let Some(first) = levels.first() else {
+            return Err(format!("OpenSlide 没有有效的层级尺寸: {}", path.display()));
+        };
+        let (w0, h0) = (first.width, first.height);
+        let properties = handle.properties();
+        let associated_images = handle.associated_image_names();
+        let name = canonical
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| id.clone());
+        let size_bytes = compute_size_bytes(&canonical);
+        let key = prop(&properties, "openslide.quickhash-1")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| prop(&properties, "mirax.GENERAL.SLIDE_ID").filter(|s| !s.trim().is_empty()))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| fallback_key(&name, size_bytes, w0, h0));
+
+        let mpp_x = parse_positive_f64(&properties, "openslide.mpp-x");
+        let mpp_y = parse_positive_f64(&properties, "openslide.mpp-y");
+        let objective_power = parse_positive_f64(&properties, "openslide.objective-power");
+        let bg_color = prop(&properties, "openslide.background-color")
+            .and_then(parse_hex_color)
+            .unwrap_or([255, 255, 255]);
+        let bbox0 = parse_bbox(&properties, w0, h0);
+
         Ok(Slide {
-            id: dir.to_string_lossy().to_string(),
+            id,
+            key,
             name,
-            dir: dir.to_path_buf(),
-            index: idx,
-            files,
+            path: canonical,
+            vendor,
+            mpp_x,
+            mpp_y,
+            objective_power,
+            bg_color,
+            w0,
+            h0,
+            bbox0,
+            levels,
+            associated_images,
+            properties,
+            size_bytes,
+            handle,
+            thumb_cache: Mutex::new(HashMap::new()),
         })
     }
 
     pub fn level_count(&self) -> usize {
-        self.index.levels.iter().filter(|l| !l.tiles.is_empty()).count()
+        self.levels.len()
     }
 
     pub fn tile_count(&self) -> usize {
-        self.index.levels.iter().map(|l| l.tiles.len()).sum()
-    }
-
-    pub fn file_size(&self) -> u64 {
-        std::fs::read_dir(&self.dir)
-            .map(|rd| {
-                rd.flatten()
-                    .filter(|e| {
-                        e.file_name()
-                            .to_string_lossy()
-                            .to_lowercase()
-                            .ends_with(".dat")
-                    })
-                    .filter_map(|e| e.metadata().ok().map(|m| m.len()))
-                    .sum()
-            })
-            .unwrap_or(0)
-    }
-
-    fn path_for(&self, file: u32) -> PathBuf {
-        self.dir.join(format!("Data{file:04}.dat"))
-    }
-
-    pub fn read_tile(&self, t: &TileRef) -> Option<Vec<u8>> {
-        let slot = self.files.get(t.file as usize)?;
-        let mut guard = slot.lock().ok()?;
-        if guard.is_none() {
-            *guard = File::open(self.path_for(t.file)).ok();
-        }
-        let f = guard.as_mut()?;
-
-        // Fast path: the recorded offset/length are exact.
-        if let Some(buf) = read_at(f, t.offset, t.len as usize) {
-            if is_soi(&buf) {
-                return Some(jpeg_slice(buf, 0));
-            }
-        }
-
-        // Recovery: a few files have their header truncated (or an extra gap
-        // inserted) mid-stream, so the recorded offsets drift by a fixed small
-        // amount.  Read a window around the recorded offset and snap to the
-        // nearest SOI instead of failing the tile.
-        const SLACK: u64 = 8192;
-        let start = t.offset.saturating_sub(SLACK);
-        let want = (t.len as u64 + SLACK * 2) as usize;
-        let buf = read_at(f, start, want)?;
-        let rel = (t.offset - start) as usize;
-        let mut best: Option<usize> = None;
-        let mut i = 0usize;
-        while i + 3 <= buf.len() {
-            if is_soi(&buf[i..]) {
-                let d = i.abs_diff(rel);
-                if best.map_or(true, |b| d < b.abs_diff(rel)) {
-                    best = Some(i);
-                }
-            }
-            i += 1;
-        }
-        let soi = best?;
-        Some(jpeg_slice(buf, soi))
-    }
-
-    /// RGBA composite of a coarse level, used for the minimap and list thumbs.
-    ///
-    /// The coarsest level is mostly white (levels 5–8 are full-slide
-    /// rectangles) and some grid cells are genuinely absent from Index.dat,
-    /// so: fill with white (the slide background), composite a mid level for
-    /// a legible tissue silhouette, and downscale before shipping — a full
-    /// level-7 RGBA frame is ~6 MB per call while a 512px thumb is ~1 MB.
-    pub fn thumbnail(&self, kind: &str) -> Option<(u32, u32, Vec<u8>)> {
-        // Compositing a level is CPU- and memory-heavy (a level-5 canvas is
-        // ~60 MB transient). The sidebar fires one request per slide at
-        // startup, so serialize composites to keep the peak flat instead of
-        // 16x spikes.
-        static THUMB_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _gate = THUMB_GATE.lock().ok();
-
-        let levels = &self.index.levels;
-        let budget: u64 = 6_000_000;
-        // smallest index == finest resolution: take the FINEST level that
-        // stays within budget (max_by_key here would always pick the
-        // coarsest qualifying level, i.e. L8, whose spatial content is
-        // unreliable). 6 Mpx selects level 6: the finest level whose tile
-        // content still matches the level-0 grid (level 5's bbox region is
-        // missing the main tissue band on these slides), and pale H&E tissue
-        // washes out to white at coarser levels after the downscale.
-        let pick = levels
+        self.levels
             .iter()
-            .enumerate()
-            .filter(|(_, l)| !l.tiles.is_empty() && l.w * l.h <= budget)
-            .min_by_key(|(i, _)| *i)
-            .map(|(i, _)| i)
-            .or_else(|| levels.iter().rposition(|l| !l.tiles.is_empty()))?;
-        let level = &levels[pick];
-        if level.tiles.is_empty() {
+            .map(|l| l.cols as usize * l.rows as usize)
+            .sum()
+    }
+
+    /// Read one 256x256 tile and encode it as JPEG (quality 90).
+    pub fn read_tile_jpeg(&self, level: usize, gx: u32, gy: u32) -> Option<Vec<u8>> {
+        let lv = self.levels.get(level)?;
+        if gx >= lv.cols || gy >= lv.rows {
             return None;
         }
-        let w = level.w as u32;
-        let h = level.h as u32;
-        // White matches the slide background; missing index cells then read
-        // as empty slide instead of a black hole.
-        let mut canvas = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]));
-        for t in &level.tiles {
-            let Some(bytes) = self.read_tile(t) else { continue };
-            let Ok(img) = image::load_from_memory(&bytes) else {
-                continue;
-            };
-            let rgba = img.to_rgba8();
-            blit(
-                &mut canvas,
-                &rgba,
-                t.x as i64 * self.index.tile_w as i64,
-                t.y as i64 * self.index.tile_h as i64,
-            );
+        let lx = gx as u64 * TILE_SIZE as u64;
+        let ly = gy as u64 * TILE_SIZE as u64;
+        if lx >= lv.width || ly >= lv.height {
+            return None;
         }
-        // All thumbs crop to the tissue bbox so the strip fills the box
-        // instead of drowning in white background. Cropping to the bbox also
-        // sidesteps the coarse levels' unreliable spatial alignment: the bbox
-        // comes from the level-0 grid, the same space the renderer and the
-        // minimap viewport math use, so the thumb spans exactly the bbox.
-        let mut out = canvas;
-        let sc = 1u64 << pick;
-        let [bx, by, bw, bh] = self.index.bbox0;
-        // "minimap" shows the WHOLE slide so the viewport rectangle always has
-        // a place to live; list/preview thumbs crop to the tissue so the slide
-        // fills the tile instead of drowning in white background.
-        let (rx, ry, rw, rh) = if kind == "minimap" {
-            (0u64, 0u64, self.index.w0, self.index.h0)
-        } else {
-            (bx, by, bw, bh)
+        let tw = (lv.width - lx).min(TILE_SIZE as u64) as u32;
+        let th = (lv.height - ly).min(TILE_SIZE as u64) as u32;
+        // OpenSlide's read_region takes x/y in LEVEL-0 coordinates.
+        let x0 = (lx as f64 * lv.downsample).round() as i64;
+        let y0 = (ly as f64 * lv.downsample).round() as i64;
+        let raw = self
+            .handle
+            .read_region_raw(x0, y0, lv.level as i32, tw as i64, th as i64)
+            .ok()?;
+        let rgb = openslide::argb_premul_to_rgb(&raw, self.bg_color);
+        let img = image::RgbImage::from_raw(tw, th, rgb)?;
+        let mut buf = Vec::with_capacity(16 * 1024);
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 90);
+        enc.encode_image(&img).ok()?;
+        Some(buf)
+    }
+
+    /// Read an arbitrary region as RGBA.  `x0`/`y0` are in level-0
+    /// coordinates; `width`/`height` are in pixels of `level`.
+    pub fn read_region_rgba(
+        &self,
+        level: usize,
+        x0: i64,
+        y0: i64,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        if width == 0 || height == 0 {
+            return Err("区域宽高不能为 0".to_string());
+        }
+        if (width as u64).saturating_mul(height as u64) > 25_000_000 {
+            return Err(format!(
+                "请求区域过大 ({width}x{height}，上限 25 百万像素)"
+            ));
+        }
+        if level >= self.levels.len() {
+            return Err(format!(
+                "层级 {level} 不存在（共 {} 层）",
+                self.levels.len()
+            ));
+        }
+        self.handle.read_region_rgba(
+            x0,
+            y0,
+            level as i32,
+            width as i64,
+            height as i64,
+            self.bg_color,
+        )
+    }
+
+    fn resize_rgba(
+        w: u32,
+        h: u32,
+        rgba: Vec<u8>,
+        max_dim: u32,
+        filter: FilterType,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        if max_dim == 0 || (w <= max_dim && h <= max_dim) {
+            return Some((w, h, rgba));
+        }
+        let img = image::RgbaImage::from_raw(w, h, rgba)?;
+        let scale = max_dim as f64 / w.max(h) as f64;
+        let nw = ((w as f64 * scale).round() as u32).max(1);
+        let nh = ((h as f64 * scale).round() as u32).max(1);
+        let small = image::imageops::resize(&img, nw, nh, filter);
+        Some((nw, nh, small.into_raw()))
+    }
+
+    /// Read a named associated image (label, macro, thumbnail), optionally
+    /// downscaled so its longest side is at most `max_dim` (0 = full size).
+    pub fn associated_image(
+        &self,
+        name: &str,
+        max_dim: u32,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let (w, h, rgba) = self.handle.read_associated_image(name, self.bg_color)?;
+        Self::resize_rgba(w, h, rgba, max_dim, FilterType::Triangle)
+    }
+
+    fn build_thumbnail(&self, kind: &str) -> Option<(u32, u32, Vec<u8>)> {
+        const MAX_DIM: u32 = 512;
+        if kind == "list" || kind == "preview" {
+            if let Some(t) = self.associated_image("thumbnail", MAX_DIM) {
+                return Some(t);
+            }
+            // Fallback: pick the coarsest level that still has a meaningful
+            // size (>= 512px on its longest side), else the coarsest level.
+            let (idx, lv) = self
+                .levels
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, l)| l.width.max(l.height) >= 512)
+                .or_else(|| self.levels.iter().enumerate().next_back())?;
+            let ds = if lv.downsample > 0.0 { lv.downsample } else { 1.0 };
+            let rw = ((self.bbox0[2] as f64) / ds).ceil().max(1.0) as u64;
+            let rh = ((self.bbox0[3] as f64) / ds).ceil().max(1.0) as u64;
+            let rw = rw.min(lv.width).max(1) as u32;
+            let rh = rh.min(lv.height).max(1) as u32;
+            let (w, h, rgba) = self
+                .read_region_rgba(idx, self.bbox0[0] as i64, self.bbox0[1] as i64, rw, rh)
+                .ok()?;
+            return Self::resize_rgba(w, h, rgba, MAX_DIM, FilterType::Triangle);
+        }
+        if kind == "minimap" {
+            // Full slide (0..w0, 0..h0) so the minimap viewport aligns.
+            let pick = self
+                .levels
+                .iter()
+                .enumerate()
+                .find(|(_, l)| {
+                    let m = l.width.max(l.height);
+                    m <= 2048 && m >= 256
+                })
+                .map(|(i, _)| i)
+                .or_else(|| {
+                    self.levels
+                        .iter()
+                        .enumerate()
+                        .find(|(_, l)| l.width.max(l.height) <= 2048)
+                        .map(|(i, _)| i)
+                })
+                .unwrap_or_else(|| self.levels.len().saturating_sub(1));
+            let mut idx = pick.min(self.levels.len().saturating_sub(1));
+            while idx + 1 < self.levels.len()
+                && self.levels[idx].width.saturating_mul(self.levels[idx].height) > 6_000_000
+            {
+                idx += 1;
+            }
+            let lv = &self.levels[idx];
+            let (w, h, rgba) = self
+                .read_region_rgba(idx, 0, 0, lv.width as u32, lv.height as u32)
+                .ok()?;
+            return Self::resize_rgba(w, h, rgba, MAX_DIM, FilterType::Triangle);
+        }
+        None
+    }
+
+    pub fn thumbnail(&self, kind: &str) -> Option<(u32, u32, Vec<u8>)> {
+        if let Ok(cache) = self.thumb_cache.lock() {
+            if let Some(hit) = cache.get(kind) {
+                return Some(hit.clone());
+            }
+        }
+        let _gate = THUMB_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(cache) = self.thumb_cache.lock() {
+            if let Some(hit) = cache.get(kind) {
+                return Some(hit.clone());
+            }
+        }
+        let result = self.build_thumbnail(kind);
+        if let Some(v) = &result {
+            if let Ok(mut cache) = self.thumb_cache.lock() {
+                cache.insert(kind.to_string(), v.clone());
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jpeg_ok(b: &[u8]) -> bool {
+        b.len() > 128 && b[0] == 0xFF && b[1] == 0xD8 && b[b.len() - 2] == 0xFF && b[b.len() - 1] == 0xD9
+    }
+
+    #[test]
+    fn real_mirax_slide_opens_and_serves_tiles() {
+        let Ok(env_path) = std::env::var("TT_SLIDE_TEST_SLIDE") else {
+            return;
         };
-        let (cx0, cy0, cx1, cy1) = (
-            (rx / sc).min(w as u64),
-            (ry / sc).min(h as u64),
-            ((rx + rw) / sc).min(w as u64).max(rx / sc + 1),
-            ((ry + rh) / sc).min(h as u64).max(ry / sc + 1),
-        );
-        if cx1 > cx0 && cy1 > cy0 && (cx1 < w as u64 || cy1 < h as u64) {
-            let crop = image::imageops::crop_imm(
-                &out,
-                cx0 as u32,
-                cy0 as u32,
-                (cx1 - cx0) as u32,
-                (cy1 - cy0) as u32,
-            );
-            out = crop.to_image();
+        let path = Path::new(&env_path);
+        if !path.exists() {
+            return;
         }
-        // Downscale so the IPC payload stays small; keep aspect ratio.
-        let (w, h) = (out.width(), out.height());
-        let max_dim = 512u32;
-        if w > max_dim || h > max_dim {
-            let s = max_dim as f64 / w.max(h) as f64;
-            let nw = ((w as f64 * s).round() as u32).max(1);
-            let nh = ((h as f64 * s).round() as u32).max(1);
-            let small = image::imageops::resize(&out, nw, nh, image::imageops::FilterType::Triangle);
-            return Some((nw, nh, small.into_raw()));
-        }
-        Some((w, h, out.into_raw()))
+        let slide = Slide::open(path).expect("open real slide");
+        assert!(!slide.name.is_empty());
+        assert!(!slide.levels.is_empty(), "level count");
+        assert!(!slide.key.is_empty());
+        assert!(slide.w0 > 0 && slide.h0 > 0);
+        assert!(slide.size_bytes > 0);
+        assert!(!slide.id.starts_with(r"\\?\"), "id: {}", slide.id);
+        let lv0 = &slide.levels[0];
+        let jpeg = slide
+            .read_tile_jpeg(0, lv0.cols / 2, lv0.rows / 2)
+            .expect("level 0 tile");
+        assert!(jpeg_ok(&jpeg), "level 0 tile JPEG markers");
+        let last = slide.levels.len() - 1;
+        let jl = slide.read_tile_jpeg(last, 0, 0).expect("coarsest tile");
+        assert!(jl.len() > 128);
+        assert_eq!(jl[0], 0xFF);
+        assert_eq!(jl[1], 0xD8);
+        let (tw, th, trgba) = slide.thumbnail("list").expect("list thumb");
+        assert!(tw > 0 && th > 0 && trgba.len() == (tw * th * 4) as usize);
+        let (mw, mh, mrgba) = slide.thumbnail("minimap").expect("minimap");
+        assert!(mw > 0 && mh > 0 && mrgba.len() == (mw * mh * 4) as usize);
+        let (rw, rh, rrgba) = slide.read_region_rgba(0, 0, 0, 64, 64).expect("region");
+        assert_eq!((rw, rh), (64, 64));
+        assert_eq!(rrgba.len(), 64 * 64 * 4);
+        assert!(slide.read_region_rgba(0, 0, 0, 10_000, 10_000).is_err());
+        assert!(slide.read_region_rgba(99, 0, 0, 16, 16).is_err());
     }
-}
-
-/// Draw `src` onto `dest` with its top-left corner at (x, y), keeping only
-/// the part that lands on the canvas.
-///
-/// `imageops::replace` panics when the source sticks out, which one edge tile
-/// of an unexpected size must not be allowed to do to a whole thumbnail.
-fn blit(dest: &mut image::RgbaImage, src: &image::RgbaImage, x: i64, y: i64) {
-    let (dw, dh) = (dest.width() as i64, dest.height() as i64);
-    let (sw, sh) = (src.width() as i64, src.height() as i64);
-    let left = (-x).max(0);
-    let top = (-y).max(0);
-    let right = (dw - x).min(sw);
-    let bottom = (dh - y).min(sh);
-    if right <= left || bottom <= top {
-        return; // entirely outside
-    }
-    let part = image::imageops::crop_imm(src, left as u32, top as u32, (right - left) as u32, (bottom - top) as u32);
-    image::imageops::replace(dest, &part.to_image(), (x + left) as i64, (y + top) as i64);
-}
-
-/// Read up to `len` bytes at `start`, returning whatever is available.
-fn read_at(f: &mut File, start: u64, len: usize) -> Option<Vec<u8>> {
-    f.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = vec![0u8; len];
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        match f.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(_) => return None,
-        }
-    }
-    buf.truncate(filled);
-    Some(buf)
-}
-
-fn is_soi(b: &[u8]) -> bool {
-    b.len() >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF
-}
-
-/// Slice one JPEG stream starting at `soi`, stopping at its EOI marker.
-fn jpeg_slice(buf: Vec<u8>, soi: usize) -> Vec<u8> {
-    let mut out = buf;
-    let mut i = soi + 2;
-    while i + 1 < out.len() {
-        if out[i] == 0xFF && out[i + 1] == 0xD9 {
-            out.truncate(i + 2);
-            break;
-        }
-        i += 1;
-    }
-    out.drain(..soi);
-    out
 }

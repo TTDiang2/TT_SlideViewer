@@ -1,6 +1,6 @@
+pub mod cell_detect;
 mod commands;
-pub mod index;
-pub mod seam;
+pub mod openslide;
 pub mod slide;
 mod store;
 #[cfg(test)]
@@ -73,22 +73,23 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_slides,
+            commands::open_slide_file,
             commands::warm_slides,
             commands::slide_info,
             commands::get_tiles,
+            commands::read_region,
+            commands::detect_cells,
             commands::slide_thumb,
+            commands::slide_associated_image,
             commands::default_root,
             commands::save_export,
+            commands::save_text_export,
             commands::load_annotations,
             commands::save_annotations,
             commands::load_settings,
             commands::save_settings,
             commands::load_views,
             commands::save_views,
-            commands::seam_config,
-            commands::seam_save_config,
-            commands::seam_detect,
-            commands::seam_measure,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

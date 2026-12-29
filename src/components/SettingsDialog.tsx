@@ -137,7 +137,7 @@ export function SettingsDialog({
         <ThemePicker value={theme} onChange={setTheme} />
       </Row>
 
-      <Row title="数据目录" desc="MIRAX 病例库，只读">
+      <Row title="数据目录" desc="切片目录，只读；支持 OpenSlide 多格式">
         <div className="flex items-center gap-2">
           <div
             className="min-w-0 flex-1 truncate rounded-lg border border-border bg-background px-2.5 py-1.5 text-[11px] text-muted-foreground"
@@ -213,9 +213,9 @@ export function SettingsDialog({
         </div>
       </Row>
 
-      <Row title="关于" desc="MIRAX 切片查看器">
+      <Row title="关于" desc="OpenSlide 多格式数字病理查看器">
         <div className="text-[11px] leading-relaxed text-tertiary">
-          {`TT SlideViewer v${__APP_VERSION__}`} · Tauri 2 + Canvas 2D
+          {`TT SlideViewer v${__APP_VERSION__}`} · Tauri 2 + Canvas 2D · OpenSlide 4.0.1
           <br />
           仅供科研与教学使用，不用于临床诊断。
         </div>

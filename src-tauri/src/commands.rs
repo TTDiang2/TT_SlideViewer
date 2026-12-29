@@ -1,22 +1,84 @@
 //! IPC commands exposed to the frontend.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, ipc::Response};
 
-use crate::seam;
 use crate::slide::Slide;
 use crate::store;
 
 /* --------------------------------------------------------------- state */
 
+/// Maximum number of slides kept open at once; older entries are closed so
+/// Windows directory handles are released.
+pub const MAX_OPEN_SLIDES: usize = 10;
+
+/// Slide extensions understood by OpenSlide that the library accepts.
+pub const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "mrxs", "svs", "ndpi", "scn", "bif", "vms", "vmu", "tif", "tiff", "svslide",
+];
+
+pub fn is_supported_slide(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| SUPPORTED_EXTENSIONS.iter().any(|s| s.eq_ignore_ascii_case(e)))
+        .unwrap_or(false)
+}
+
 #[derive(Default)]
 pub struct Store {
     slides: HashMap<String, Arc<Slide>>,
+    order: VecDeque<String>,
+}
+
+impl Store {
+    fn touch(&mut self, id: &str) {
+        if let Some(pos) = self.order.iter().position(|x| x == id) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(id.to_string());
+    }
+
+    fn insert(&mut self, slide: Arc<Slide>) -> Arc<Slide> {
+        let id = slide.id.clone();
+        if let Some(existing) = self.slides.get(&id).cloned() {
+            self.touch(&id);
+            return existing;
+        }
+        self.slides.insert(id.clone(), slide.clone());
+        self.touch(&id);
+        self.evict();
+        slide
+    }
+
+    fn evict(&mut self) {
+        while self.slides.len() > MAX_OPEN_SLIDES {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.slides.remove(&old);
+        }
+    }
+
+    fn retain_root(&mut self, root: &Path) {
+        let root_norm = crate::slide::normalize_path_id(root);
+        let root_path = Path::new(&root_norm);
+        let remove: Vec<String> = self
+            .slides
+            .iter()
+            .filter(|(_, s)| !Path::new(&s.id).starts_with(root_path))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in remove {
+            self.slides.remove(&id);
+            self.order.retain(|x| x != &id);
+        }
+    }
 }
 
 /// Parsed slides, shared by every command.
@@ -27,26 +89,47 @@ pub struct AppState {
 impl AppState {
     fn lock(&self) -> MutexGuard<'_, Store> {
         // A poisoned lock only means a thread panicked while holding it. The
-        // map itself is still consistent (nothing inside can panic), so the
-        // app must not become unusable because of it.
+        // map itself is still consistent, so the app must not become unusable.
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The parsed slide with this id, parsing it now if this is the first time.
-    /// The lock is held to look the slide up or to insert it - never while
-    /// parsing, so one slide being read does not hold up tile requests.
+    /// The opened slide with this id, opening it now if it is not cached.
+    /// The lock is never held while OpenSlide parses a new slide.
     fn get(&self, id: &str) -> Result<Arc<Slide>, String> {
-        if let Some(s) = self.lock().slides.get(id).cloned() {
-            return Ok(s);
+        let norm_id = crate::slide::strip_extended_prefix(id);
+        {
+            let mut st = self.lock();
+            if let Some(s) = st.slides.get(&norm_id).cloned() {
+                st.touch(&norm_id);
+                return Ok(s);
+            }
         }
-        let dir = PathBuf::from(id);
-        if !dir.join("Index.dat").exists() {
-            return Err(format!("不是有效的切片目录: {id}"));
+        if !is_supported_slide(Path::new(&norm_id)) {
+            return Err(format!("不支持的切片格式: {norm_id}"));
         }
-        let slide = Arc::new(Slide::open(&dir)?);
-        let mut store = self.lock();
-        // another command may have parsed the same slide in the meantime
-        Ok(store.slides.entry(id.to_string()).or_insert(slide).clone())
+        let slide = Arc::new(Slide::open(Path::new(&norm_id))?);
+        let mut st = self.lock();
+        Ok(st.insert(slide))
+    }
+
+    /// Open up to `MAX_OPEN_SLIDES` uncached slides ahead of time.
+    fn warm(&self, ids: &[String]) {
+        let mut warmed = 0usize;
+        for id in ids {
+            if warmed >= MAX_OPEN_SLIDES {
+                break;
+            }
+            if self.lock().slides.contains_key(id) {
+                continue;
+            }
+            if !is_supported_slide(Path::new(id)) {
+                continue;
+            }
+            if let Ok(slide) = Slide::open(Path::new(id)) {
+                self.lock().insert(Arc::new(slide));
+                warmed += 1;
+            }
+        }
     }
 }
 
@@ -88,21 +171,26 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 
 /* --------------------------------------------------------------- names */
 
-/// Split a slide folder name into (case number, site, tooth).
+/// Split a slide name into (case number, site, tooth).
+///
+/// The case number is the first pure-digit token; when there is none it is
+/// left empty rather than guessing a filename fragment.
 fn split_name(name: &str) -> (String, String, String) {
     let parts: Vec<&str> = name.split_whitespace().collect();
-    // Case number: prefer a pure-digit token, fall back to the first token.
     let case_no = parts
         .iter()
         .find(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-        .or_else(|| parts.first())
         .map(|s| s.to_string())
         .unwrap_or_default();
     let mut site = String::new();
     let mut tooth = String::new();
     for p in parts.iter().rev() {
         let lower = p.to_lowercase();
-        if p.contains('腭') || p.contains('龈') || lower.contains("palate") || lower.contains("gingiva") {
+        if p.contains('腭')
+            || p.contains('龈')
+            || lower.contains("palate")
+            || lower.contains("gingiva")
+        {
             site = p.to_string();
             break;
         }
@@ -117,13 +205,77 @@ fn split_name(name: &str) -> (String, String, String) {
     (case_no, site, tooth)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NatPart {
+    Num(String),
+    Text(String),
+}
+
+impl NatPart {
+    fn num(raw: &str) -> NatPart {
+        let trimmed = raw.trim_start_matches('0');
+        NatPart::Num(if trimmed.is_empty() {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        })
+    }
+}
+
+impl Ord for NatPart {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (NatPart::Num(a), NatPart::Num(b)) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+            (NatPart::Text(a), NatPart::Text(b)) => a.cmp(b),
+            (NatPart::Num(_), NatPart::Text(_)) => Ordering::Less,
+            (NatPart::Text(_), NatPart::Num(_)) => Ordering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for NatPart {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Split a filename into alternating text and numeric chunks so `2 foo`
+/// sorts before `10 foo`, `Case_2` before `Case_10`, and `S24-001` before
+/// `S24-002`.
+fn natural_sort_key(name: &str) -> Vec<NatPart> {
+    let mut parts = Vec::new();
+    let chars: Vec<char> = name.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let raw: String = chars[start..i].iter().collect();
+            parts.push(NatPart::num(&raw));
+        } else {
+            let start = i;
+            while i < chars.len() && !chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let raw: String = chars[start..i].iter().collect();
+            parts.push(NatPart::Text(raw.to_lowercase()));
+        }
+    }
+    parts
+}
+
 #[derive(Serialize)]
 pub struct SlideMeta {
     pub id: String,
+    pub key: String,
     pub name: String,
     pub case_no: String,
     pub site: String,
     pub tooth: String,
+    pub vendor: String,
+    pub objective_power: f64,
     pub levels: usize,
     pub tiles: usize,
     pub mpp: f64,
@@ -139,6 +291,7 @@ pub struct LevelInfo {
     pub width: u64,
     pub height: u64,
     pub mpp: f64,
+    pub downsample: f64,
 }
 
 #[derive(Serialize)]
@@ -148,8 +301,12 @@ pub struct SlideInfo {
     pub case_no: String,
     pub site: String,
     pub tooth: String,
+    pub key: String,
+    pub vendor: String,
     /// layer-0 micrometres per pixel; 0 when the scan does not say
     pub mpp: f64,
+    pub mpp_y: f64,
+    pub objective_power: f64,
     /// layer-0 canvas
     pub width: u64,
     pub height: u64,
@@ -157,33 +314,86 @@ pub struct SlideInfo {
     pub bbox: [u64; 4],
     pub levels: Vec<LevelInfo>,
     pub size_mb: u64,
-    /// Layout of this scan, read from Slidedat.ini and the tiles
     pub tile_w: u32,
     pub tile_h: u32,
     pub grid_w: u32,
     pub grid_h: u32,
+    pub associated_images: Vec<String>,
+    pub properties: HashMap<String, String>,
 }
 
 fn meta_of(s: &Slide) -> SlideMeta {
     let (case_no, site, tooth) = split_name(&s.name);
     SlideMeta {
         id: s.id.clone(),
+        key: s.key.clone(),
         name: s.name.clone(),
         case_no,
         site,
         tooth,
-        levels: s.level_count(),
+        vendor: s.vendor.clone(),
+        objective_power: s.objective_power,
+        levels: s.levels.len(),
         tiles: s.tile_count(),
-        mpp: s.index.mpp0,
-        width: s.index.bbox0[2],
-        height: s.index.bbox0[3],
-        size_mb: s.file_size() / (1024 * 1024),
+        mpp: s.mpp_x,
+        width: s.bbox0[2],
+        height: s.bbox0[3],
+        size_mb: s.size_bytes / (1024 * 1024),
+    }
+}
+
+fn info_of(s: &Slide) -> SlideInfo {
+    let (case_no, site, tooth) = split_name(&s.name);
+    let levels = s
+        .levels
+        .iter()
+        .map(|l| LevelInfo {
+            level: l.level,
+            tiles: l.cols as usize * l.rows as usize,
+            width: l.width,
+            height: l.height,
+            mpp: if s.mpp_x > 0.0 {
+                s.mpp_x * l.downsample
+            } else {
+                0.0
+            },
+            downsample: l.downsample,
+        })
+        .collect();
+    let (grid_w, grid_h) = s
+        .levels
+        .first()
+        .map(|l| (l.cols, l.rows))
+        .unwrap_or((0, 0));
+    SlideInfo {
+        id: s.id.clone(),
+        name: s.name.clone(),
+        case_no,
+        site,
+        tooth,
+        key: s.key.clone(),
+        vendor: s.vendor.clone(),
+        mpp: s.mpp_x,
+        mpp_y: s.mpp_y,
+        objective_power: s.objective_power,
+        width: s.w0,
+        height: s.h0,
+        bbox: s.bbox0,
+        levels,
+        size_mb: s.size_bytes / (1024 * 1024),
+        tile_w: crate::slide::TILE_SIZE,
+        tile_h: crate::slide::TILE_SIZE,
+        grid_w,
+        grid_h,
+        associated_images: s.associated_images.clone(),
+        properties: s.properties.clone(),
     }
 }
 
 /* --------------------------------------------------------------- slides */
 
-/// A folder under the data root that looks like a slide but could not be opened.
+/// A folder or file under the data root that looks like a slide but could
+/// not be opened.
 #[derive(Serialize)]
 pub struct SkippedSlide {
     pub name: String,
@@ -196,119 +406,134 @@ pub struct ListSlidesResult {
     pub skipped: Vec<SkippedSlide>,
 }
 
-fn sort_key(p: &Path) -> u32 {
-    p.file_name()
-        .and_then(|s| s.to_string_lossy().split_whitespace().next().map(|t| t.to_string()))
-        .and_then(|t| t.parse::<u32>().ok())
-        .unwrap_or(u32::MAX)
-}
-
 fn list_slides_blocking(app: &AppState, root: &Path) -> Result<ListSlidesResult, String> {
     if !root.is_dir() {
         return Err(format!("目录不存在: {}", root.display()));
     }
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    app.lock().retain_root(&canonical);
+
+    let mut files: Vec<PathBuf> = Vec::new();
     let mut skipped: Vec<SkippedSlide> = Vec::new();
-    for ent in fs::read_dir(root).map_err(|e| format!("读取目录失败: {e}"))?.flatten() {
+    for ent in fs::read_dir(&canonical)
+        .map_err(|e| format!("读取目录失败: {e}"))?
+        .flatten()
+    {
         let p = ent.path();
-        if !p.is_dir() {
-            continue;
-        }
-        if p.join("Index.dat").exists() {
-            candidates.push(p);
-        } else if p.join("Slidedat.ini").exists() {
-            // Looks like a slide but cannot be opened as one. It must be
-            // reported: a slide that just disappears from the library sends
-            // the user looking for a problem that is not theirs.
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if p.is_file() {
+            if is_supported_slide(&p) {
+                files.push(p);
+            }
+        } else if p.is_dir() {
+            if !p.join("Index.dat").exists() && !p.join("Slidedat.ini").exists() {
+                continue;
+            }
+            // When `<name>.mrxs` sits next to `<name>/`, the folder is that
+            // slide's data directory, not a broken standalone slide.
+            let matching_mrxs = canonical.join(format!("{name}.mrxs"));
+            if matching_mrxs.is_file() {
+                continue;
+            }
+            if canonical
+                .join(format!("{name}.MRXS"))
+                .is_file()
+            {
+                continue;
+            }
             skipped.push(SkippedSlide {
-                name: ent.file_name().to_string_lossy().into_owned(),
-                reason: "缺少 Index.dat".into(),
+                name,
+                reason: "缺少同名的 .mrxs 入口文件（MIRAX 需要 .mrxs 文件与同名文件夹配对）".into(),
             });
         }
     }
-    candidates.sort_by_key(|p| sort_key(p));
+    files.sort_by(|a, b| {
+        let ka = natural_sort_key(&a.file_name().unwrap_or_default().to_string_lossy());
+        let kb = natural_sort_key(&b.file_name().unwrap_or_default().to_string_lossy());
+        ka.cmp(&kb).then_with(|| a.cmp(b))
+    });
+
     let mut slides = Vec::new();
-    for dir in candidates {
-        let name = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let id = dir.to_string_lossy().into_owned();
+    for file in files {
+        let name = file
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let id = crate::slide::strip_extended_prefix(&file.to_string_lossy());
         match app.get(&id) {
             Ok(s) => slides.push(meta_of(&s)),
             Err(e) => skipped.push(SkippedSlide { name, reason: e }),
         }
     }
-    skipped.sort_by(|a, b| a.name.cmp(&b.name));
+    skipped.sort_by(|a, b| {
+        natural_sort_key(&a.name)
+            .cmp(&natural_sort_key(&b.name))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     Ok(ListSlidesResult { slides, skipped })
 }
 
 #[tauri::command]
-pub async fn list_slides(state: State<'_, Arc<AppState>>, root: String) -> Result<ListSlidesResult, String> {
+pub async fn list_slides(
+    state: State<'_, Arc<AppState>>,
+    root: String,
+) -> Result<ListSlidesResult, String> {
     let app = state.inner().clone();
     blocking(move || list_slides_blocking(&app, Path::new(&root))).await
 }
 
-/// Warm the parse cache in the background so opening a slide is instant.
+/// Open one slide file chosen by the user and report its metadata.
 #[tauri::command]
-pub async fn warm_slides(state: State<'_, Arc<AppState>>, ids: Vec<String>) -> Result<(), String> {
+pub async fn open_slide_file(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<SlideMeta, String> {
     let app = state.inner().clone();
     blocking(move || {
-        for id in ids {
-            if app.lock().slides.contains_key(&id) {
-                continue;
-            }
-            // Failures were already reported by list_slides (or will be by
-            // slide_info when the slide is opened); warming is best effort.
-            if let Ok(s) = Slide::open(Path::new(&id)) {
-                app.lock().slides.entry(id).or_insert_with(|| Arc::new(s));
-            }
+        let p = Path::new(&path);
+        if !p.is_file() {
+            return Err(format!("文件不存在: {path}"));
         }
+        if !is_supported_slide(p) {
+            return Err(format!("不支持的切片格式: {path}"));
+        }
+        let s = app.get(&path)?;
+        Ok(meta_of(&s))
+    })
+    .await
+}
+
+/// Warm the slide cache in the background so opening a slide is instant.
+#[tauri::command]
+pub async fn warm_slides(
+    state: State<'_, Arc<AppState>>,
+    ids: Vec<String>,
+) -> Result<(), String> {
+    let app = state.inner().clone();
+    blocking(move || {
+        app.warm(&ids);
         Ok(())
     })
     .await
 }
 
 #[tauri::command]
-pub async fn slide_info(state: State<'_, Arc<AppState>>, id: String) -> Result<SlideInfo, String> {
+pub async fn slide_info(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<SlideInfo, String> {
     let app = state.inner().clone();
     blocking(move || {
         let s = app.get(&id)?;
-        let (case_no, site, tooth) = split_name(&s.name);
-        let levels = s
-            .index
-            .levels
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| !l.tiles.is_empty())
-            .map(|(i, l)| LevelInfo {
-                level: i as u8,
-                tiles: l.tiles.len(),
-                width: l.w,
-                height: l.h,
-                mpp: s.index.mpp0 * (1u64 << i) as f64,
-            })
-            .collect();
-        Ok(SlideInfo {
-            id: s.id.clone(),
-            name: s.name.clone(),
-            case_no,
-            site,
-            tooth,
-            mpp: s.index.mpp0,
-            width: s.index.w0,
-            height: s.index.h0,
-            bbox: s.index.bbox0,
-            levels,
-            size_mb: s.file_size() / (1024 * 1024),
-            tile_w: s.index.tile_w,
-            tile_h: s.index.tile_h,
-            grid_w: s.index.grid_w,
-            grid_h: s.index.grid_h,
-        })
+        Ok(info_of(&s))
     })
     .await
 }
 
 /// Tiles a batch returns at most; the frontend sweeps larger regions in strips.
-const MAX_TILES_PER_BATCH: u32 = 600;
+const MAX_TILES_PER_BATCH: u32 = 256;
+/// Hard cap on the encoded IPC tile frame (~12 MB).
+const MAX_BYTES_PER_BATCH: usize = 12 * 1024 * 1024;
 
 #[tauri::command]
 pub async fn get_tiles(
@@ -320,56 +545,110 @@ pub async fn get_tiles(
     x1: u32,
     y1: u32,
 ) -> Result<Response, String> {
-    let slide = state.inner().get(&id)?;
-    let mut frame: Vec<u8> = Vec::with_capacity(4096);
-    frame.extend_from_slice(&0u32.to_le_bytes());
-    let mut count = 0u32;
-    // A level the slide does not have simply has no tiles.
-    if let Some(lv) = slide.index.levels.get(level as usize) {
-        let (mut a, mut b) = (x0, y0);
-        let (mut c, mut d) = (x1, y1);
-        if a > c {
-            std::mem::swap(&mut a, &mut c);
-        }
-        if b > d {
-            std::mem::swap(&mut b, &mut d);
-        }
-        // Clamp to the tiles that exist at this level: a request for a
-        // gigantic empty rectangle must not be walked cell by cell.
-        let (max_x, max_y) = (lv.w / slide.index.tile_w as u64, lv.h / slide.index.tile_h as u64);
-        a = (a as u64).min(max_x) as u32;
-        c = (c as u64).min(max_x) as u32;
-        b = (b as u64).min(max_y) as u32;
-        d = (d as u64).min(max_y) as u32;
-        'outer: for y in b..=d {
-            for x in a..=c {
-                if count >= MAX_TILES_PER_BATCH {
-                    break 'outer;
+    let app = state.inner().clone();
+    blocking(move || {
+        let slide = app.get(&id)?;
+        let mut frame: Vec<u8> = Vec::with_capacity(4096);
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        let mut count = 0u32;
+        if let Some(lv) = slide.levels.get(level as usize) {
+            if lv.cols > 0 && lv.rows > 0 {
+                let (mut a, mut b) = (x0, y0);
+                let (mut c, mut d) = (x1, y1);
+                if a > c {
+                    std::mem::swap(&mut a, &mut c);
                 }
-                let Some(t) = lv.get(x, y) else { continue };
-                let Some(bytes) = slide.read_tile(t) else { continue };
-                frame.extend_from_slice(&x.to_le_bytes());
-                frame.extend_from_slice(&y.to_le_bytes());
-                frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                frame.extend_from_slice(&bytes);
-                count += 1;
+                if b > d {
+                    std::mem::swap(&mut b, &mut d);
+                }
+                a = a.min(lv.cols - 1);
+                c = c.min(lv.cols - 1);
+                b = b.min(lv.rows - 1);
+                d = d.min(lv.rows - 1);
+                'outer: for y in b..=d {
+                    for x in a..=c {
+                        if count >= MAX_TILES_PER_BATCH {
+                            break 'outer;
+                        }
+                        let jpeg = guarded("读取切片", || {
+                            Ok(slide.read_tile_jpeg(level as usize, x, y))
+                        })
+                        .ok()
+                        .flatten();
+                        let Some(bytes) = jpeg else { continue };
+                        if frame.len() + 12 + bytes.len() > MAX_BYTES_PER_BATCH {
+                            break 'outer;
+                        }
+                        frame.extend_from_slice(&x.to_le_bytes());
+                        frame.extend_from_slice(&y.to_le_bytes());
+                        frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                        frame.extend_from_slice(&bytes);
+                        count += 1;
+                    }
+                }
             }
         }
-    }
-    frame[0..4].copy_from_slice(&count.to_le_bytes());
-    Ok(Response::new(frame))
+        frame[0..4].copy_from_slice(&count.to_le_bytes());
+        Ok(Response::new(frame))
+    })
+    .await
 }
 
-/// Returns `[u32 width][u32 height][RGBA pixels]` for a coarse composite.
+/// Returns `[u32 width][u32 height][RGBA pixels]`.
 #[tauri::command]
-pub async fn slide_thumb(state: State<'_, Arc<AppState>>, id: String, kind: String) -> Result<Response, String> {
+pub async fn read_region(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    level: u8,
+    x0: i64,
+    y0: i64,
+    width: u32,
+    height: u32,
+) -> Result<Response, String> {
     let app = state.inner().clone();
-    // Compositing a level decodes dozens of JPEGs. On an async worker that
-    // delays every tile request behind it at start-up, when the whole
-    // library asks for its thumbnails at once.
-    blocking(move || Ok(app.get(&id)?.thumbnail(&kind)))
-        .await
-        .map(|composite| match composite {
+    blocking(move || {
+        let slide = app.get(&id)?;
+        let (w, h, px) = guarded("读取区域", || {
+            slide.read_region_rgba(level as usize, x0, y0, width, height)
+        })?;
+        let mut out = Vec::with_capacity(px.len() + 8);
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&px);
+        Ok(Response::new(out))
+    })
+    .await
+}
+
+/// Automatic cell/nuclei detection inside a polygon ROI.
+#[tauri::command]
+pub async fn detect_cells(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    params: crate::cell_detect::CellDetectParams,
+) -> Result<crate::cell_detect::CellDetectResult, String> {
+    let app = state.inner().clone();
+    blocking(move || {
+        let slide = app.get(&id)?;
+        guarded("自动细胞计数", || {
+            crate::cell_detect::detect_cells(&slide, &params)
+        })
+    })
+    .await
+}
+
+/// Returns `[u32 width][u32 height][RGBA pixels]` for a thumbnail.
+#[tauri::command]
+pub async fn slide_thumb(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    kind: String,
+) -> Result<Response, String> {
+    let app = state.inner().clone();
+    blocking(move || {
+        let slide = app.get(&id)?;
+        let thumb = guarded("生成缩略图", || Ok(slide.thumbnail(&kind)))?;
+        Ok(match thumb {
             Some((w, h, px)) => {
                 let mut out = Vec::with_capacity(px.len() + 8);
                 out.extend_from_slice(&w.to_le_bytes());
@@ -379,6 +658,43 @@ pub async fn slide_thumb(state: State<'_, Arc<AppState>>, id: String, kind: Stri
             }
             None => Response::new(Vec::new()),
         })
+    })
+    .await
+}
+
+/// Returns `[u32 width][u32 height][RGBA pixels]` for an associated image
+/// (`label`, `macro`, `thumbnail`), downscaled to at most 1600px.
+#[tauri::command]
+pub async fn slide_associated_image(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    name: String,
+) -> Result<Response, String> {
+    let app = state.inner().clone();
+    blocking(move || {
+        let slide = app.get(&id)?;
+        let img = guarded("读取附加图像", || Ok(slide.associated_image(&name, 1600)))?;
+        Ok(match img {
+            Some((w, h, px)) => {
+                let mut out = Vec::with_capacity(px.len() + 8);
+                out.extend_from_slice(&w.to_le_bytes());
+                out.extend_from_slice(&h.to_le_bytes());
+                out.extend_from_slice(&px);
+                Response::new(out)
+            }
+            None => Response::new(Vec::new()),
+        })
+    })
+    .await
+}
+
+fn has_supported_slide(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .any(|e| e.path().is_file() && is_supported_slide(&e.path()))
+        })
+        .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -399,38 +715,77 @@ pub fn default_root() -> Option<String> {
     }
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("DATA"));
+        candidates.push(cwd.join("data"));
         if let Some(parent) = cwd.parent() {
             candidates.push(parent.join("DATA"));
+            candidates.push(parent.join("data"));
         }
     }
     for c in candidates {
-        if c.is_dir()
-            && fs::read_dir(&c)
-                .map(|rd| {
-                    rd.flatten()
-                        .any(|e| e.path().is_dir() && e.path().join("Index.dat").exists())
-                })
-                .unwrap_or(false)
-        {
+        if c.is_dir() && has_supported_slide(&c) {
             return Some(c.to_string_lossy().to_string());
         }
     }
     None
 }
 
-#[tauri::command]
-pub fn save_export(path: String, bytes_b64: String) -> Result<String, String> {
-    use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(bytes_b64.trim())
-        .map_err(|e| format!("图像解码失败: {e}"))?;
-    let p = PathBuf::from(&path);
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+/* --------------------------------------------------------------- exports */
+
+fn validate_export_path(path: &Path, allowed: &[&str], kind: &str) -> Result<(), String> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("{kind}路径不能包含 .."));
     }
-    // No backup copy: this is a file the user chose to write, not a store.
-    store::write_atomic(&p, &bytes, false).map_err(|e| format!("写入失败: {e}"))?;
-    Ok(p.to_string_lossy().to_string())
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !allowed.contains(&ext.as_str()) {
+        let shown = if ext.is_empty() {
+            "(无扩展名)".to_string()
+        } else {
+            ext
+        };
+        return Err(format!("不支持的{kind}格式: {shown}"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_export(path: String, bytes_b64: String) -> Result<String, String> {
+    let p = PathBuf::from(&path);
+    validate_export_path(&p, &["png", "jpg", "jpeg"], "图像")?;
+    blocking(move || {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(bytes_b64.trim())
+            .map_err(|e| format!("图像解码失败: {e}"))?;
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+            }
+        }
+        // No backup copy: this is a file the user chose to write, not a store.
+        store::write_atomic(&p, &bytes, false).map_err(|e| format!("写入失败: {e}"))?;
+        Ok(p.to_string_lossy().to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_text_export(path: String, content: String) -> Result<String, String> {
+    let p = PathBuf::from(&path);
+    validate_export_path(&p, &["csv", "geojson", "json"], "文本导出")?;
+    blocking(move || {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+            }
+        }
+        store::write_atomic(&p, content.as_bytes(), false).map_err(|e| format!("写入失败: {e}"))?;
+        Ok(p.to_string_lossy().to_string())
+    })
+    .await
 }
 
 /* --------------------------------------------------------------- stores */
@@ -481,11 +836,16 @@ pub fn load_annotations(app: AppHandle) -> Result<AnnotationsLoad, String> {
 }
 
 #[tauri::command]
-pub fn save_annotations(app: AppHandle, json: String) -> Result<(), String> {
-    // Validate before writing: text from the frontend never reaches the disk unchecked.
-    let value = store::parse_json(&json).map_err(|e| format!("标注不是合法的 JSON，未保存: {e}"))?;
-    let path = data_dir(&app)?.join("annotations.json");
-    store::write_json(&path, &value).map_err(|e| format!("写入标注失败 ({}): {e}", path.display()))
+pub async fn save_annotations(app: AppHandle, json: String) -> Result<(), String> {
+    blocking(move || {
+        // Validate before writing: text from the frontend never reaches the disk unchecked.
+        let value =
+            store::parse_json(&json).map_err(|e| format!("标注不是合法的 JSON，未保存: {e}"))?;
+        let path = data_dir(&app)?.join("annotations.json");
+        store::write_json(&path, &value)
+            .map_err(|e| format!("写入标注失败 ({}): {e}", path.display()))
+    })
+    .await
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -538,9 +898,13 @@ pub fn load_settings(app: AppHandle) -> Result<SettingsLoad, String> {
 }
 
 #[tauri::command]
-pub fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
-    let path = data_dir(&app)?.join("settings.json");
-    store::write_json(&path, &settings).map_err(|e| format!("写入设置失败 ({}): {e}", path.display()))
+pub async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+    blocking(move || {
+        let path = data_dir(&app)?.join("settings.json");
+        store::write_json(&path, &settings)
+            .map_err(|e| format!("写入设置失败 ({}): {e}", path.display()))
+    })
+    .await
 }
 
 #[derive(Serialize)]
@@ -566,88 +930,14 @@ pub fn load_views(app: AppHandle) -> Result<ViewsLoad, String> {
 }
 
 #[tauri::command]
-pub fn save_views(app: AppHandle, json: String) -> Result<(), String> {
-    let value = store::parse_json(&json).map_err(|e| format!("视图记录不是合法的 JSON，未保存: {e}"))?;
-    let path = data_dir(&app)?.join("views.json");
-    // A cache: compact, and no need to keep a backup of the previous version.
-    store::write_atomic(&path, value.to_string().as_bytes(), false)
-        .map_err(|e| format!("写入视图记录失败 ({}): {e}", path.display()))
-}
-
-/* --------------------------------------------------------------- seams */
-
-/// Stored stitch-correction configuration.
-///
-/// `mode` is the global switch: "off" renders the nominal grid (default),
-/// "auto" applies the per-slide tables below.  The tables are sparse - only
-/// the rows/columns the scanner actually duplicated appear in them - so the
-/// UI can list them and the user can edit or drop individual entries.
-#[derive(Serialize, Deserialize, Default, Clone)]
-pub struct SeamConfig {
-    #[serde(default)]
-    pub mode: String,
-    /// slide id -> one table keyed in layer-0 tiles
-    #[serde(default)]
-    pub tables: HashMap<String, seam::SeamTable>,
-    /// Config layout version.  < 2 means it predates automatic, structure-
-    /// driven seam correction, so its "off" was the old default, not a choice.
-    #[serde(default)]
-    pub cfg_v: u32,
-}
-
-#[derive(Serialize)]
-pub struct SeamLoad {
-    pub config: SeamConfig,
-    pub recovered_from: Option<String>,
-}
-
-fn seam_path(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(data_dir(app)?.join("seams.json"))
-}
-
-#[tauri::command]
-pub fn seam_config(app: AppHandle) -> Result<SeamLoad, String> {
-    let path = seam_path(&app)?;
-    let loaded = store::read_json::<SeamConfig>(&path)
-        .map_err(|e| format!("读取接缝配置失败 ({}): {e}", path.display()))?;
-    Ok(SeamLoad {
-        config: loaded.value,
-        recovered_from: recovered(&loaded.recovered_from).recovered_from,
-    })
-}
-
-#[tauri::command]
-pub fn seam_save_config(app: AppHandle, config: SeamConfig) -> Result<(), String> {
-    let path = seam_path(&app)?;
-    store::write_json(&path, &config).map_err(|e| format!("写入接缝配置失败 ({}): {e}", path.display()))
-}
-
-/// Measure one level of one slide. Blocks for a few seconds.
-#[tauri::command]
-pub async fn seam_detect(state: State<'_, Arc<AppState>>, id: String, level: usize) -> Result<seam::SeamTable, String> {
-    let app = state.inner().clone();
+pub async fn save_views(app: AppHandle, json: String) -> Result<(), String> {
     blocking(move || {
-        let slide = app.get(&id)?;
-        guarded("分析接缝", move || seam::detect(&slide, level))
-    })
-    .await
-}
-
-/// Measure one seam the user pointed at. `axis` is "row" or "col", `index` is
-/// the tile row/column at `level` whose trailing edge is the seam.
-#[tauri::command]
-pub async fn seam_measure(
-    state: State<'_, Arc<AppState>>,
-    id: String,
-    level: usize,
-    axis: String,
-    index: u32,
-    fallback: u32,
-) -> Result<seam::SeamProbe, String> {
-    let app = state.inner().clone();
-    blocking(move || {
-        let slide = app.get(&id)?;
-        guarded("测量接缝", move || seam::measure(&slide, level, &axis, index, fallback))
+        let value =
+            store::parse_json(&json).map_err(|e| format!("视图记录不是合法的 JSON，未保存: {e}"))?;
+        let path = data_dir(&app)?.join("views.json");
+        // A cache: compact, and no need to keep a backup of the previous version.
+        store::write_atomic(&path, value.to_string().as_bytes(), false)
+            .map_err(|e| format!("写入视图记录失败 ({}): {e}", path.display()))
     })
     .await
 }
@@ -657,8 +947,7 @@ mod tests {
     use super::*;
 
     fn split(name: &str) -> (String, String, String) {
-        let (a, b, c) = split_name(name);
-        (a, b, c)
+        split_name(name)
     }
 
     #[test]
@@ -671,21 +960,50 @@ mod tests {
     }
 
     #[test]
-    fn names_without_the_expected_tokens_still_get_a_case_number() {
-        // no digits: the first word is the case number, nothing else is guessed
-        assert_eq!(split("control A5"), ("control".into(), String::new(), String::new()));
-        assert_eq!(split("biopsy"), ("biopsy".into(), String::new(), String::new()));
+    fn names_without_digits_do_not_fabricate_a_case_number() {
+        assert_eq!(split("control A5"), (String::new(), String::new(), String::new()));
+        assert_eq!(split("biopsy"), (String::new(), String::new(), String::new()));
         assert_eq!(split(""), (String::new(), String::new(), String::new()));
         // several numbers: the first pure-digit token wins
         assert_eq!(split("H&E 2024 11 5 sample"), ("2024".into(), String::new(), String::new()));
+        // "S24-001" has no pure-digit token
+        assert_eq!(split("S24-001"), (String::new(), String::new(), String::new()));
     }
 
     #[test]
     fn site_and_tooth_detection_do_not_over_reach() {
         // "Gingiva" contains a "g" but is not a tooth; a lone "G" is not either
         assert_eq!(split("3 G 腭"), ("3".into(), "腭".into(), String::new()));
-        // no pure-digit token: the first word becomes the case number
-        assert_eq!(split("GA12 sample"), ("GA12".into(), String::new(), String::new()));
+        assert_eq!(split("GA12 sample"), (String::new(), String::new(), String::new()));
+    }
+
+    #[test]
+    fn natural_sort_orders_numbers_numerically() {
+        let mut names = vec![
+            "10 foo",
+            "2 foo",
+            "Case_10",
+            "Case_2",
+            "S24-002",
+            "S24-001",
+            "Case_1",
+        ];
+        names.sort_by_key(|n| natural_sort_key(n));
+        assert_eq!(
+            names,
+            vec![
+                "2 foo",
+                "10 foo",
+                "Case_1",
+                "Case_2",
+                "Case_10",
+                "S24-001",
+                "S24-002"
+            ]
+        );
+        assert!(natural_sort_key("2 foo") < natural_sort_key("10 foo"));
+        assert!(natural_sort_key("Case_2") < natural_sort_key("Case_10"));
+        assert!(natural_sort_key("S24-001") < natural_sort_key("S24-002"));
     }
 
     #[test]
@@ -698,23 +1016,6 @@ mod tests {
         let empty: Settings = serde_json::from_str("{}").expect("parse");
         assert_eq!((empty.cache_mb, empty.default_zoom.as_str()), (400, "fit"));
         assert_eq!(serde_json::to_string(&empty).expect("serialise"), r#"{"root":"","cache_mb":400,"default_zoom":"fit","theme":"","quality":"","show_status":true,"show_cache":false}"#);
-    }
-
-    #[test]
-    fn a_seam_config_with_obsolete_fields_still_loads() {
-        // a file written by an earlier version, carrying fields this one no longer has
-        let cfg: SeamConfig = serde_json::from_str(
-            r#"{"mode":"auto","cfg_v":2,"shade_mode":"off","shade":{},"tables":{"s1":{"rows0":{"7":132},"cols0":{},"tested":12,"hits":1,"u_row":132,"u_col":0,"level":0,"suspect_rows0":{"9":40},"dx_rows0":{"7":-2},"checked_rows":3}}}"#,
-        )
-        .expect("parse");
-        assert_eq!(cfg.mode, "auto");
-        let table = cfg.tables.get("s1").expect("table");
-        assert_eq!(table.rows0.get(&7), Some(&132));
-        assert!(!table.cleared);
-        assert_eq!(table.v, 0, "old tables are re-measured by the frontend");
-        // every field is optional, so a partially written table is not fatal
-        let partial: SeamConfig = serde_json::from_str(r#"{"tables":{"s":{"rows0":{"3":9}}}}"#).expect("parse");
-        assert_eq!(partial.tables["s"].rows0.get(&3), Some(&9));
     }
 
     #[test]
@@ -746,12 +1047,69 @@ mod tests {
     }
 
     #[test]
-    fn slides_sort_by_leading_number_and_nameless_numbers_go_last() {
-        let dir = std::env::temp_dir();
-        let key = |n: &str| sort_key(&dir.join(n));
-        assert_eq!(key("1 a"), 1);
-        assert_eq!(key("10 b"), 10);
-        assert_eq!(key("Case 03 c"), u32::MAX, "the first word is not a number");
-        assert_eq!(key("misc"), u32::MAX);
+    fn export_paths_reject_traversal_and_unknown_extensions() {
+        assert!(validate_export_path(Path::new(r"C:\out\a.png"), &["png"], "图像").is_ok());
+        assert!(validate_export_path(Path::new(r"C:\out\A.JPEG"), &["png", "jpg", "jpeg"], "图像").is_ok());
+        assert!(validate_export_path(Path::new(r"C:\out\a.exe"), &["png"], "图像").is_err());
+        assert!(validate_export_path(Path::new(r"C:\out\a.csv"), &["csv", "json"], "文本").is_ok());
+        assert!(validate_export_path(Path::new(r"C:\out\a.txt"), &["csv", "json"], "文本").is_err());
+        assert!(validate_export_path(Path::new(r"C:\out\..\a.png"), &["png"], "图像").is_err());
+        assert!(validate_export_path(Path::new("../a.png"), &["png"], "图像").is_err());
+    }
+
+    #[test]
+    fn lru_cache_evicts_oldest_and_caps_open_slides() {
+        let Ok(env_dir) = std::env::var("TT_SLIDE_TEST_DIR") else {
+            return;
+        };
+        let data = Path::new(&env_dir);
+        let Ok(rd) = fs::read_dir(data) else { return };
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && is_supported_slide(p))
+            .collect();
+        files.sort();
+        if files.len() <= MAX_OPEN_SLIDES {
+            return;
+        }
+        let mut store = Store::default();
+        let mut ids = Vec::new();
+        for p in files.iter().take(MAX_OPEN_SLIDES + 3) {
+            let slide = Arc::new(Slide::open(p).expect("open slide"));
+            let id = slide.id.clone();
+            ids.push(id);
+            store.insert(slide);
+            assert!(store.slides.len() <= MAX_OPEN_SLIDES);
+        }
+        assert_eq!(store.slides.len(), MAX_OPEN_SLIDES);
+        // The first three opened were evicted.
+        for id in &ids[..3] {
+            assert!(!store.slides.contains_key(id), "oldest slide should be evicted");
+        }
+        // The newest is present, and touching a cached slide protects it.
+        let newest = ids.last().unwrap().clone();
+        assert!(store.slides.contains_key(&newest));
+        let survivor = ids[ids.len() - MAX_OPEN_SLIDES].clone();
+        assert!(store.slides.contains_key(&survivor));
+        store.touch(&survivor);
+        // Inserting one more evicts the least recently used, not `survivor`.
+        let extra = files
+            .iter()
+            .skip(MAX_OPEN_SLIDES + 3)
+            .find_map(|p| Slide::open(p).ok())
+            .or_else(|| Slide::open(&files[0]).ok());
+        if let Some(s) = extra {
+            store.insert(Arc::new(s));
+            assert!(store.slides.len() <= MAX_OPEN_SLIDES);
+            assert!(store.slides.contains_key(&survivor), "touched slide survives");
+        }
+        // Changing root evicts slides not under the new root.
+        let empty_root = std::env::temp_dir();
+        store.retain_root(&empty_root);
+        assert!(store
+            .slides
+            .values()
+            .all(|s| s.path.starts_with(&empty_root)));
     }
 }

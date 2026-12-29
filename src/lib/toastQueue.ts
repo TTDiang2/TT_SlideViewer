@@ -22,8 +22,8 @@ const MAX_WAITING_ERRORS = 6;
 /**
  * One toast on screen at a time. An error stays until it has been read: later
  * errors wait in line, and routine news only shows afterwards (just the
- * latest of it). A routine "40 seams corrected" must never push a "your
- * annotations file was damaged" out of sight after a second.
+ * latest of it). Routine news must never push a "your annotations file was
+ * damaged" error out of sight after a second.
  */
 export function createToastQueue(show: (t: ToastState | null) => void): ToastQueue {
   let cur: ToastState | null = null;

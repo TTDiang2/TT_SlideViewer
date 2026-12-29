@@ -1,6 +1,6 @@
 ﻿import { useEffect, useRef, useState } from "react";
 import { slideThumb } from "@/lib/ipc";
-import type { Viewport } from "@/lib/coords";
+import { screenToLayer0, type Viewport } from "@/lib/coords";
 
 interface Props {
   slideId: string;
@@ -81,36 +81,39 @@ export function Minimap({
     ctx.strokeRect(bbox[0] * kx, bbox[1] * ky, bbox[2] * kx, bbox[3] * ky);
     ctx.restore();
 
-    // viewport rectangle, in thumbnail pixels
-    const l0x0 = (0 - viewport.tx) / viewport.scale;
-    const l0y0 = (0 - viewport.ty) / viewport.scale;
-    const l0x1 = (viewSize.w - viewport.tx) / viewport.scale;
-    const l0y1 = (viewSize.h - viewport.ty) / viewport.scale;
-    const vx = l0x0 * kx;
-    const vy = l0y0 * ky;
-    const vw = (l0x1 - l0x0) * kx;
-    const vh = (l0y1 - l0y0) * ky;
+    // Viewport quad: project all four screen corners through the affine
+    // transform, so rotation and flips show the exact visible orientation.
+    const quad = [
+      screenToLayer0(viewport, 0, 0),
+      screenToLayer0(viewport, viewSize.w, 0),
+      screenToLayer0(viewport, viewSize.w, viewSize.h),
+      screenToLayer0(viewport, 0, viewSize.h),
+    ].map((p) => ({ x: p.x * kx, y: p.y * ky }));
 
-    const clampX = (v: number) => Math.max(0, Math.min(v, w));
-    const clampY = (v: number) => Math.max(0, Math.min(v, h));
-    const x0 = clampX(vx);
-    const x1 = clampX(vx + vw);
-    const y0 = clampY(vy);
-    const y1 = clampY(vy + vh);
+    const xs = quad.map((p) => p.x);
+    const ys = quad.map((p) => p.y);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    const outside = maxX < 0 || minX > w || maxY < 0 || minY > h;
 
     ctx.strokeStyle = accent;
     ctx.lineWidth = 1.5;
     ctx.fillStyle = "rgba(201,162,39,0.18)";
-    if (x1 - x0 >= 1 && y1 - y0 >= 1) {
-      // keep a hairline visible even when the viewport is a tiny sliver
-      const rw = Math.max(2, x1 - x0);
-      const rh = Math.max(2, y1 - y0);
-      ctx.fillRect(x0, y0, rw, rh);
-      ctx.strokeRect(x0 + 0.5, y0 + 0.5, rw - 1, rh - 1);
+    if (!outside) {
+      ctx.beginPath();
+      ctx.moveTo(quad[0].x, quad[0].y);
+      for (let i = 1; i < quad.length; i++) ctx.lineTo(quad[i].x, quad[i].y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
     } else {
-      // the viewport lies completely outside the slide: mark the edge
-      const px = clampX(vx + vw / 2);
-      const py = clampY(vy + vh / 2);
+      // the viewport lies completely outside the slide: mark the nearest edge
+      const cx = (minX + maxX) / 2;
+      const cy = (minY + maxY) / 2;
+      const px = Math.max(0, Math.min(cx, w));
+      const py = Math.max(0, Math.min(cy, h));
       ctx.beginPath();
       ctx.arc(px, py, 3.5, 0, Math.PI * 2);
       ctx.fillStyle = accent;

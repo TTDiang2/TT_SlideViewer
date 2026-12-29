@@ -1,17 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+﻿import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { Crosshair, FolderSearch, Loader2, Trash2 } from "lucide-react";
+import { Clock, FilePlus, FolderSearch, Loader2, Lock, RefreshCw, Trash2, Unlock } from "lucide-react";
 import { TitleBar } from "@/components/TitleBar";
 import { ResizeHandles } from "@/components/ResizeHandles";
 import { SlideList } from "@/components/SlideList";
 import { ViewerCanvas, type ViewerHandle, type ViewerStatus } from "@/components/ViewerCanvas";
 import { Minimap } from "@/components/Minimap";
-import { ToolBar } from "@/components/ToolBar";
+import { MagPresetBar, ToolBar } from "@/components/ToolBar";
 import { StatusBar } from "@/components/StatusBar";
 import { SettingsDialog } from "@/components/SettingsDialog";
-import { SeamPanel } from "@/components/SeamPanel";
 import { ShortcutHelp } from "@/components/ShortcutHelp";
+import { SlideMetaModal } from "@/components/SlideMetaModal";
+import { ExportDialog, type ExportOptions as ExportDialogOptions } from "@/components/ExportDialog";
+import { AnnotationPanel } from "@/components/AnnotationPanel";
+import { AdjustmentsPopover } from "@/components/AdjustmentsPopover";
+import { AutoCountPanel, type AutoCountParams } from "@/components/AutoCountPanel";
 import { SplitPane } from "@/components/SplitPane";
 import { VelocityToast } from "@/components/ui/VelocityToast";
 import { SpringSelect } from "@/components/ui/SpringSelect";
@@ -19,24 +24,46 @@ import { MorphingDialog } from "@/components/ui/MorphingDialog";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Form";
 import { useAnnotations, useSlideInfo, useSlides } from "@/hooks/useSlide";
-import { tableOf, useSeams, type ToastState } from "@/hooks/useSeams";
 import { useViews } from "@/hooks/useViews";
-import { createToastQueue } from "@/lib/toastQueue";
+import { createToastQueue, type ToastState } from "@/lib/toastQueue";
+import { SaveQueue } from "@/lib/saveQueue";
+import { legacyIdsForSlide } from "@/lib/slideKey";
 import { tileCache } from "@/lib/tileCache";
 import { useTheme } from "@/lib/theme";
 import {
   defaultRoot,
+  detectCells,
   loadSettings,
+  openSlideFile,
   saveExport,
   saveSettings,
-  seamMeasure,
-  type SeamProbeDto,
-  type SeamTableDto,
+  saveTextExport,
+  type CellDetectResult,
+  type Settings,
   type SlideInfo,
+  type SlideMeta,
 } from "@/lib/ipc";
-import { formatUm, niceScaleBar, screenToLayer0, type Rect, type Viewport } from "@/lib/coords";
-import { TABLE_VERSION } from "@/lib/seam";
-import type { Pt, Tool } from "@/lib/types";
+import {
+  fitScale,
+  formatUm,
+  niceScaleBar,
+  screenToLayer0,
+  visibleLayer0,
+  type Rect,
+  type Viewport,
+} from "@/lib/coords";
+import {
+  COUNT_CATEGORIES,
+  DEFAULT_ADJUSTMENTS,
+  colorForCategory,
+  type Annotation,
+  type CountCategory,
+  type ImageAdjustments,
+  type Pt,
+  type Tool,
+} from "@/lib/types";
+import { annotationBounds, annotationMetrics, countSummary } from "@/lib/geometry";
+import { annotationsToCsv, annotationsToGeoJson, geoJsonToAnnotations } from "@/lib/annotationIO";
 import { cn } from "@/lib/utils";
 
 /** Annotation ink that stays readable on the current theme's canvas. */
@@ -45,24 +72,82 @@ const ACCENT_INK = { light: "#8f7214", dark: "#c9a227" } as const;
 /** Upper zoom limit: 8 screen px per layer-0 px. */
 const MAX_SCALE = 8;
 
-/** What a slide's stitch table looks like before anything was measured. */
-const BLANK: SeamTableDto = {
-  rows0: {},
-  cols0: {},
-  tested: 0,
-  hits: 0,
-  u_row: 0,
-  u_col: 0,
-  level: 0,
-  divisions: 0,
-  v: TABLE_VERSION,
-};
+/** Extensions the backend can open through open_slide_file. */
+const SLIDE_EXTENSIONS = ["mrxs", "svs", "ndpi", "scn", "bif", "vms", "vmu", "tif", "tiff", "svslide"];
+const SLIDE_EXT_RE = /\.(mrxs|svs|ndpi|scn|bif|vms|vmu|tif|tiff|svslide)$/i;
+const RECENT_KEY = "tt-slideviewer:recent";
+
+function isSlideFile(path: string): boolean {
+  return SLIDE_EXT_RE.test(path);
+}
+
+function baseName(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+function readRecent(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v): v is string => typeof v === "string").slice(0, 8);
+  } catch {
+    return [];
+  }
+}
 
 type Side = "L" | "R";
-/** Annotations and stitch changes share one undo history. */
-type EditKind = "annotation" | "seam";
+
+interface Registration {
+  dx: number;
+  dy: number;
+  scaleRatio: number;
+  angleDelta: number;
+}
 
 const noop = () => undefined;
+
+const DEFAULT_AUTO_COUNT_PARAMS: AutoCountParams = {
+  stain: "he",
+  sensitivity: 0.5,
+  min_diameter_um: 3.5,
+  max_diameter_um: 18.0,
+  split_strength: 0.5,
+  dab_threshold: 0.35,
+};
+
+interface AutoCountState {
+  side: Side;
+  slideId: string;
+  slideKey: string;
+  roiId: string;
+  roiLabel: string;
+  polygon: [number, number][];
+}
+
+/** ROI outline in layer-0 pixels; rects become 4 corners, polygons pass through. */
+function polygonForAnnotation(a: Annotation): [number, number][] | null {
+  if (a.type === "rect" && a.points.length >= 2) {
+    const [p, q] = a.points;
+    const x0 = Math.min(p.x, q.x);
+    const x1 = Math.max(p.x, q.x);
+    const y0 = Math.min(p.y, q.y);
+    const y1 = Math.max(p.y, q.y);
+    if (x1 - x0 <= 0 || y1 - y0 <= 0) return null;
+    return [
+      [x0, y0],
+      [x1, y0],
+      [x1, y1],
+      [x0, y1],
+    ];
+  }
+  if (a.type === "polygon" && a.points.length >= 3) {
+    return a.points.map((p) => [p.x, p.y]);
+  }
+  return null;
+}
 
 export default function App() {
   const [root, setRoot] = useState("");
@@ -79,6 +164,11 @@ export default function App() {
   const [maximized, setMaximized] = useState(false);
   const [tool, setTool] = useState<Tool>("pan");
   const [dual, setDual] = useState(false);
+  /** pane that receives toolbar / keyboard / panel actions while split */
+  const [focusedSide, setFocusedSide] = useState<Side>("L");
+  /** dual-pane registration link: locked keeps slide-space alignment while moving */
+  const [dualLocked, setDualLocked] = useState(false);
+  const [registration, setRegistration] = useState<Registration | null>(null);
   /** Space is held: a drag pans whatever tool is active */
   const [spacePan, setSpacePan] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -91,23 +181,61 @@ export default function App() {
   /** standard | high | ultra - how early the finest pyramid level is used */
   const [quality, setQuality] = useState("high");
   const [status, setStatus] = useState<ViewerStatus>({ level: 0, scale: 1, x: 0, y: 0 });
+  const [rightStatus, setRightStatus] = useState<ViewerStatus>({ level: 0, scale: 1, x: 0, y: 0 });
   const [view, setView] = useState<{ vp: Viewport; size: { w: number; h: number } }>({
     vp: { scale: 0.01, tx: 0, ty: 0 },
     size: { w: 0, h: 0 },
   });
+  const [rightView, setRightView] = useState<{ vp: Viewport; size: { w: number; h: number } }>({
+    vp: { scale: 0.01, tx: 0, ty: 0 },
+    size: { w: 0, h: 0 },
+  });
+  const [adjustmentsBySide, setAdjustmentsBySide] = useState<Record<Side, ImageAdjustments>>({
+    L: { ...DEFAULT_ADJUSTMENTS },
+    R: { ...DEFAULT_ADJUSTMENTS },
+  });
   const [cacheStats, setCacheStats] = useState({ rate: 0, bytes: 0 });
   const [toast, setToast] = useState<ToastState | null>(null);
-  const [seamOpen, setSeamOpen] = useState(false);
-  const [seamBusy, setSeamBusy] = useState(false);
-  const [seamAll, setSeamAll] = useState<{ done: number; total: number } | null>(null);
-  const [seamPick, setSeamPick] = useState(false);
-  const [probe, setProbe] = useState<{ p: SeamProbeDto | null; at: { x: number; y: number } } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [textDlg, setTextDlg] = useState<{ id?: string; at?: Pt } | null>(null);
+  const [textDlg, setTextDlg] = useState<{ side: Side; id?: string; at?: Pt } | null>(null);
   const [textVal, setTextVal] = useState("");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedBySide, setSelectedBySide] = useState<Record<Side, string | null>>({ L: null, R: null });
   const [marqueeMode, setMarqueeMode] = useState(false);
   const [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  /** layer-0 rectangle of the last marquee drag (exact, captured when drawn) */
+  const [marqueeL0, setMarqueeL0] = useState<Rect | null>(null);
+  /** single files opened outside the data root */
+  const [extraSlides, setExtraSlides] = useState<SlideMeta[]>([]);
+  const [recent, setRecent] = useState<string[]>(() => readRecent());
+  const [dragOver, setDragOver] = useState(false);
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [panelOpen, setPanelOpen] = useState(true);
+  const [allHidden, setAllHidden] = useState(false);
+  const [countCategory, setCountCategory] = useState<CountCategory>(COUNT_CATEGORIES[0]);
+  const [autoCount, setAutoCount] = useState<AutoCountState | null>(null);
+  const [autoCountParams, setAutoCountParams] = useState<AutoCountParams>({
+    ...DEFAULT_AUTO_COUNT_PARAMS,
+  });
+  const [autoCountResult, setAutoCountResult] = useState<CellDetectResult | null>(null);
+  const [autoCountLoading, setAutoCountLoading] = useState(false);
+  const [autoCountError, setAutoCountError] = useState<string | null>(null);
+  const [autoCountDrawMode, setAutoCountDrawMode] = useState(false);
+  const autoCountReqRef = useRef(0);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportInitialScope, setExportInitialScope] = useState<"view" | "marquee">("view");
+  const importInputRef = useRef<HTMLInputElement>(null);
+
+  /** directory slides plus single-opened files, deduplicated by id (extras first). */
+  const allSlides = useMemo(() => {
+    const seen = new Set<string>();
+    const out: SlideMeta[] = [];
+    for (const s of [...extraSlides, ...slides]) {
+      if (seen.has(s.id)) continue;
+      seen.add(s.id);
+      out.push(s);
+    }
+    return out;
+  }, [extraSlides, slides]);
 
   const leftRef = useRef<ViewerHandle>(null);
   const rightRef = useRef<ViewerHandle>(null);
@@ -116,9 +244,14 @@ export default function App() {
   infoRef.current = info;
   rightInfoRef.current = rightInfo;
   const spaceHeld = useRef(false);
-  /** the pane that is being moved by the other one right now */
-  const syncGuard = useRef<Side | null>(null);
-  const hist = useRef<{ undo: EditKind[]; redo: EditKind[] }>({ undo: [], redo: [] });
+  /** per-side timestamp until which echoed onView from a programmatic move is ignored */
+  const guardRef = useRef<Record<Side, number>>({ L: 0, R: 0 });
+  const dualRef = useRef(dual);
+  dualRef.current = dual;
+  const lockedRef = useRef(dualLocked);
+  lockedRef.current = dualLocked;
+  const registrationRef = useRef<Registration | null>(registration);
+  registrationRef.current = registration;
   const tileErrorAt = useRef(0);
   /** changes with every toast shown, so each message starts its own clock */
   const [toastKey, setToastKey] = useState(0);
@@ -138,50 +271,218 @@ export default function App() {
   );
   const dismissToast = useCallback(() => toasts.dismiss(), [toasts]);
 
+  const settingsQueueRef = useRef<SaveQueue<Settings> | null>(null);
+  if (!settingsQueueRef.current) {
+    settingsQueueRef.current = new SaveQueue<Settings>(
+      async (settings) => {
+        await saveSettings(settings);
+      },
+      {
+        debounceMs: 500,
+        onError: (e) => toastError(`设置保存失败：${String(e)}`),
+      },
+    );
+  }
+  const settingsQueue = settingsQueueRef.current;
+
+  useEffect(() => {
+    const onLeave = () => void settingsQueue.flush();
+    window.addEventListener("beforeunload", onLeave);
+    return () => {
+      window.removeEventListener("beforeunload", onLeave);
+      void settingsQueue.flush();
+    };
+  }, [settingsQueue]);
+
   /* ------------------------------------------------------------ history */
 
-  const pushEdit = useCallback((kind: EditKind) => {
-    const h = hist.current;
-    h.undo.push(kind);
-    if (h.undo.length > 120) h.undo.shift();
-    h.redo = [];
+  // Only trust info that belongs to the current active slide (F1).
+  const activeKey = info && info.id === activeId ? info.key : null;
+  const rightKey = rightInfo && rightInfo.id === rightId ? rightInfo.key : null;
+  const annotations = useAnnotations(activeKey, { onError: toastError, onEdit: noop }, rightKey);
+
+  const keyOf = (side: Side) => (side === "L" ? activeKey : rightKey);
+  const metaOf = (side: Side): SlideInfo | null =>
+    side === "L" ? (info && info.id === activeId ? info : null) : rightInfo && rightInfo.id === rightId ? rightInfo : null;
+  const statusOf = (side: Side): ViewerStatus => (side === "L" ? status : rightStatus);
+  const viewerFor = (side: Side): ViewerHandle | null => (side === "L" ? leftRef.current : rightRef.current);
+
+  const selectedId = selectedBySide[focusedSide];
+  const selectForSide = (side: Side, id: string | null) =>
+    setSelectedBySide((prev) => (prev[side] === id ? prev : { ...prev, [side]: id }));
+  const setSelectedId = (id: string | null) => selectForSide(focusedSide, id);
+
+  /* ------------------------------------------------------- ROI auto count */
+
+  const closeAutoCount = useCallback(() => {
+    autoCountReqRef.current += 1;
+    setAutoCount(null);
+    setAutoCountResult(null);
+    setAutoCountError(null);
+    setAutoCountLoading(false);
   }, []);
-  const pushAnnotation = useCallback(() => pushEdit("annotation"), [pushEdit]);
-  const pushSeam = useCallback(() => pushEdit("seam"), [pushEdit]);
 
-  const seams = useSeams(toastMsg, pushSeam);
-  const annotations = useAnnotations(activeId, { onError: toastError, onEdit: pushAnnotation });
-  const { undo: undoAnnotations, redo: redoAnnotations } = annotations;
-  const { undo: undoSeams, redo: redoSeams } = seams;
+  const startAutoCountForAnnotation = (side: Side, id: string) => {
+    const key = keyOf(side);
+    const meta = metaOf(side);
+    if (!key || !meta) return;
+    const a = annotations.getList(key).find((x) => x.id === id);
+    if (!a) return;
+    const polygon = polygonForAnnotation(a);
+    if (!polygon) return;
+    const label = (a.label || a.text || "").trim();
+    autoCountReqRef.current += 1;
+    setAutoCountDrawMode(false);
+    setAutoCountResult(null);
+    setAutoCountError(null);
+    setAutoCount({
+      side,
+      slideId: meta.id,
+      slideKey: key,
+      roiId: a.id,
+      roiLabel: label || (a.type === "rect" ? "矩形 ROI" : "多边形 ROI"),
+      polygon,
+    });
+    setTool("pan");
+  };
 
-  /** Undo the most recent edit of either kind. */
-  const undo = useCallback(() => {
-    for (;;) {
-      const kind = hist.current.undo.pop();
-      if (!kind) return;
-      const done = kind === "annotation" ? undoAnnotations() : undoSeams();
-      if (done) {
-        hist.current.redo.push(kind);
-        setSelectedId(null);
-        return;
+  const startAutoCountRoiDraw = () => {
+    autoCountReqRef.current += 1;
+    setAutoCount(null);
+    setAutoCountResult(null);
+    setAutoCountError(null);
+    setAutoCountLoading(false);
+    setAutoCountDrawMode(true);
+    setTool("rect");
+    selectForSide(focusedSide, null);
+    toastMsg({ title: "拖动框选要自动计数的 ROI 区域", variant: "info", duration: 3000 });
+  };
+
+  const addAnnotationFor = (side: Side, a: Omit<Annotation, "id">): Annotation | undefined => {
+    const key = keyOf(side);
+    const meta = metaOf(side);
+    const made = annotations.addFor(key, a);
+    if (made && autoCountDrawMode && a.type === "rect" && key && meta) {
+      const polygon = polygonForAnnotation(made);
+      setAutoCountDrawMode(false);
+      setTool("pan");
+      if (polygon) {
+        autoCountReqRef.current += 1;
+        setAutoCountResult(null);
+        setAutoCountError(null);
+        setAutoCount({
+          side,
+          slideId: meta.id,
+          slideKey: key,
+          roiId: made.id,
+          roiLabel: "框选 ROI",
+          polygon,
+        });
       }
     }
-  }, [undoAnnotations, undoSeams]);
+    return made;
+  };
 
-  const redo = useCallback(() => {
-    for (;;) {
-      const kind = hist.current.redo.pop();
-      if (!kind) return;
-      const done = kind === "annotation" ? redoAnnotations() : redoSeams();
-      if (done) {
-        hist.current.undo.push(kind);
-        return;
-      }
+  const applyAutoCount = () => {
+    if (!autoCount || !autoCountResult || autoCountResult.cells.length === 0) return;
+    const items: Omit<Annotation, "id">[] = autoCountResult.cells.map((c) => ({
+      type: "count",
+      points: [{ x: c.x, y: c.y }],
+      category: c.category,
+      color: colorForCategory(c.category),
+      slide: autoCount.slideId,
+      level: autoCountResult.level_used,
+    }));
+    annotations.addManyFor(autoCount.slideKey, items);
+    toastMsg({
+      title: `已写入 ${items.length} 个计数点（密度 ${Math.round(autoCountResult.density_per_mm2)} /mm²），可手动增删或 Ctrl+Z 撤销`,
+      variant: "success",
+      duration: 6000,
+    });
+    closeAutoCount();
+    setTool("pan");
+  };
+
+  const focusedInfo = focusedSide === "L" ? info : rightInfo;
+  const focusedStatus = statusOf(focusedSide);
+  const focusedView = focusedSide === "L" ? view : rightView;
+  const focusedKey = keyOf(focusedSide);
+  const focusedList = annotations.getList(focusedKey);
+  const focusedViewer = () => viewerFor(focusedSide);
+
+  const undo = () => {
+    const side = focusedSide;
+    if (annotations.undoFor(keyOf(side))) selectForSide(side, null);
+  };
+
+  const redo = () => {
+    annotations.redoFor(keyOf(focusedSide));
+  };
+
+  const toggleDual = () => {
+    if (dual) {
+      setDual(false);
+      setFocusedSide("L");
+      setDualLocked(false);
+      setRegistration(null);
+      registrationRef.current = null;
+    } else {
+      setDual(true);
     }
-  }, [redoAnnotations, redoSeams]);
+  };
 
-  const canUndo = annotations.canUndo || seams.canUndo;
-  const canRedo = annotations.canRedo || seams.canRedo;
+  // Reset the link when the right-hand slide changes.
+  useEffect(() => {
+    setDualLocked(false);
+    setRegistration(null);
+    registrationRef.current = null;
+    setSelectedBySide((prev) => (prev.R === null ? prev : { ...prev, R: null }));
+  }, [rightId]);
+
+  // Live preview: debounce detector calls while sliders move; ignore stale responses.
+  useEffect(() => {
+    const reqId = ++autoCountReqRef.current;
+    if (!autoCount) {
+      setAutoCountResult(null);
+      setAutoCountError(null);
+      setAutoCountLoading(false);
+      return;
+    }
+    setAutoCountLoading(true);
+    setAutoCountError(null);
+    const timer = window.setTimeout(() => {
+      detectCells(autoCount.slideId, { ...autoCountParams, polygon: autoCount.polygon })
+        .then((res) => {
+          if (reqId !== autoCountReqRef.current) return;
+          setAutoCountResult(res);
+          setAutoCountLoading(false);
+        })
+        .catch((e) => {
+          if (reqId !== autoCountReqRef.current) return;
+          setAutoCountResult(null);
+          setAutoCountError(String(e));
+          setAutoCountLoading(false);
+        });
+    }, 160);
+    return () => window.clearTimeout(timer);
+  }, [autoCount, autoCountParams]);
+
+  // Close the panel if its ROI's slide leaves the pane.
+  useEffect(() => {
+    if (!autoCount) return;
+    const stillThere =
+      autoCount.side === "L" ? autoCount.slideKey === activeKey : autoCount.slideKey === rightKey;
+    if (!stillThere) {
+      closeAutoCount();
+      setAutoCountDrawMode(false);
+    }
+  }, [activeKey, rightKey, autoCount, closeAutoCount]);
+
+  // The one-click ROI draw mode is tightly coupled to the rect tool.
+  useEffect(() => {
+    if (autoCountDrawMode && tool !== "rect") setAutoCountDrawMode(false);
+  }, [tool, autoCountDrawMode]);
+
 
   /* ------------------------------------------------------------- window */
 
@@ -228,19 +529,16 @@ export default function App() {
 
   useEffect(() => {
     if (!booted) return;
-    const t = window.setTimeout(() => {
-      void saveSettings({
-        root,
-        cache_mb: cacheMb,
-        default_zoom: defaultZoom,
-        theme: choice,
-        quality,
-        show_status: showStatus,
-        show_cache: showCache,
-      }).catch((e) => toastError(`设置保存失败：${String(e)}`));
-    }, 500);
-    return () => window.clearTimeout(t);
-  }, [booted, root, cacheMb, defaultZoom, choice, quality, showStatus, showCache, toastError]);
+    settingsQueue.schedule({
+      root,
+      cache_mb: cacheMb,
+      default_zoom: defaultZoom,
+      theme: choice,
+      quality,
+      show_status: showStatus,
+      show_cache: showCache,
+    });
+  }, [booted, root, cacheMb, defaultZoom, choice, quality, showStatus, showCache, settingsQueue]);
 
   useEffect(() => {
     tileCache.clear();
@@ -263,24 +561,35 @@ export default function App() {
 
   useEffect(() => {
     if (!loaded) return;
-    if (slides.length === 0) {
+    if (allSlides.length === 0) {
       setActiveId(null);
       return;
     }
-    if (!activeId || !slides.some((s) => s.id === activeId)) {
-      setActiveId(slides[0].id);
-      setRightId(slides[1]?.id ?? slides[0].id);
+    if (!activeId || !allSlides.some((s) => s.id === activeId)) {
+      setActiveId(allSlides[0].id);
+      setRightId(allSlides[1]?.id ?? allSlides[0].id);
     }
-  }, [slides, loaded, activeId]);
+  }, [allSlides, loaded, activeId]);
+
+  // Move data stored under legacy path-based keys onto the stable slide key.
+  useEffect(() => {
+    if (!info || info.id !== activeId) return;
+    const legacy = legacyIdsForSlide(info);
+    views.migrateKey(info.key, legacy);
+    if (annotations.loaded) annotations.migrateKey(info.key, legacy);
+  }, [info, activeId, views.ready, views.migrateKey, annotations.loaded, annotations.migrateKey]);
 
   useEffect(() => {
     setTool("pan");
-    setSelectedId(null);
-    if (!info) return;
-    const id = info.id;
-    // Read the remembered position now: the viewer reports its default view
-    // within a frame of mounting, and that report would overwrite it.
-    const mem = defaultZoom === "last" ? views.get(id) : undefined;
+    setSelectedBySide({ L: null, R: null });
+    setAllHidden(false);
+    closeAutoCount();
+    setAutoCountDrawMode(false);
+    if (!info || info.id !== activeId) return;
+    // With "last", wait until views.json has loaded so a slow load doesn't
+    // overwrite the remembered position with a fit view.
+    if (defaultZoom === "last" && !views.ready) return;
+    const mem = defaultZoom === "last" ? views.get(info.key) : undefined;
     const t = window.setTimeout(() => {
       const v = leftRef.current;
       if (!v) return;
@@ -290,161 +599,9 @@ export default function App() {
       else v.fit();
     }, 40);
     return () => window.clearTimeout(t);
-    // runs when the slide or the default-zoom mode changes
+    // runs when the slide, the default-zoom mode, or the view store readiness changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [info?.id, defaultZoom]);
-
-  /* --------------------------------------------------------------- seams */
-
-  const seamTable = useMemo(() => tableOf(seams.cfg, info?.id), [seams.cfg, info?.id]);
-  const rightSeamTable = useMemo(() => tableOf(seams.cfg, rightInfo?.id), [seams.cfg, rightInfo?.id]);
-  const seamEnabled = seams.enabled;
-  // the automatic analysis after opening, or a manual "re-analyse" of this slide:
-  // either way the boundaries are not settled yet, so nothing may be measured
-  const seamAnalyzing = !!info && (seams.analyzing === info.id || seamBusy);
-  const seamHits = seamTable
-    ? Object.keys(seamTable.rows0 ?? {}).length + Object.keys(seamTable.cols0 ?? {}).length
-    : 0;
-  const seamLevel = status.level;
-
-  useEffect(() => {
-    seams.requestAnalysis(info?.id);
-  }, [info?.id, seams.ready, seams.cfg.mode, seams.requestAnalysis]);
-
-  useEffect(() => {
-    if (dual) seams.requestAnalysis(rightInfo?.id);
-  }, [dual, rightInfo?.id, seams.ready, seams.cfg.mode, seams.requestAnalysis]);
-
-  // Tell the user what was applied and by how much - silently changing pixels
-  // is worse than one short toast.
-  useEffect(() => {
-    const t = info ? tableOf(seams.cfg, info.id) : null;
-    if (!t || t.cleared) return;
-    const hits = Object.keys(t.rows0 ?? {}).length + Object.keys(t.cols0 ?? {}).length;
-    if (hits === 0 || (!t.u_row && !t.u_col)) return;
-    toastMsg({
-      title: `已应用接缝校正（${hits} 处）`,
-      desc: `行 ${t.u_row} px / 列 ${t.u_col} px，约 ${((t.u_row || t.u_col) * (info?.mpp || 0)).toFixed(1)} µm · 状态栏可查看或关闭`,
-      variant: "info",
-    });
-    // only when another slide is opened
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [info?.id]);
-
-  /** click on a boundary -> measure that one seam, then ask */
-  const onSeamPickAt = useCallback(
-    async (axis: "row" | "col", index: number, level: number, at: { x: number; y: number }) => {
-      const id = infoRef.current?.id;
-      if (!id) return;
-      const t = seams.cfg.tables?.[id];
-      const fallback = axis === "row" ? (t?.u_row ?? 0) : (t?.u_col ?? 0);
-      setProbe({ p: null, at });
-      try {
-        const p = await seamMeasure(id, level, axis, index, fallback);
-        setProbe({ p, at });
-      } catch (e) {
-        setProbe(null);
-        toastError(`接缝测量失败：${String(e)}`);
-      }
-    },
-    [seams.cfg, toastError],
-  );
-
-  const applyProbe = useCallback(() => {
-    if (!probe?.p || probe.p.u <= 0) return;
-    const id = infoRef.current?.id;
-    if (!id) return;
-    const p = probe.p;
-    const ok = seams.commit((prev) => {
-      const cur: SeamTableDto = prev.tables?.[id] ?? { ...BLANK };
-      const rows0 = { ...(cur.rows0 ?? {}) };
-      const cols0 = { ...(cur.cols0 ?? {}) };
-      const mr = new Set(cur.manual_rows0 ?? []);
-      const mc = new Set(cur.manual_cols0 ?? []);
-      if (p.axis === "row") {
-        rows0[String(p.index0)] = p.u;
-        mr.add(p.index0);
-      } else {
-        cols0[String(p.index0)] = p.u;
-        mc.add(p.index0);
-      }
-      return {
-        ...prev,
-        mode: "auto",
-        tables: {
-          ...prev.tables,
-          [id]: {
-            ...cur,
-            rows0,
-            cols0,
-            manual_rows0: [...mr],
-            manual_cols0: [...mc],
-            hits: Object.keys(rows0).length + Object.keys(cols0).length,
-            cleared: false,
-            v: TABLE_VERSION,
-          },
-        },
-      };
-    });
-    setProbe(null);
-    if (ok) {
-      toastMsg({
-        title: `已加入 ${p.axis === "row" ? "行" : "列"} ${p.index0}`,
-        desc: `收 ${p.u} px · ${((p.u * (infoRef.current?.mpp ?? 0)) / 1).toFixed(1)} µm，可撤销`,
-        variant: "success",
-      });
-    }
-  }, [probe, seams.commit, toastMsg]);
-
-  /** Manual re-measurement of the current slide. */
-  const onSeamDetect = useCallback(async () => {
-    const id = infoRef.current?.id;
-    if (!id || seamBusy) return;
-    setSeamBusy(true);
-    try {
-      const hits = await seams.detect(id);
-      toastMsg(
-        hits
-          ? { title: `已重新校正 ${hits} 处接缝`, desc: "可按 Ctrl+Z 撤销", variant: "success" }
-          : { title: "这张切片没有检测到接缝", desc: "可能本来就没有照片重叠", variant: "info" },
-      );
-    } catch (e) {
-      toastError(`接缝分析失败：${String(e)}`);
-    } finally {
-      setSeamBusy(false);
-    }
-  }, [seamBusy, seams.detect, toastError, toastMsg]);
-
-  /** Measure every slide in the folder that has not been measured yet. */
-  const onSeamApplyAll = useCallback(async () => {
-    if (seamAll || seamBusy || slides.length === 0) return;
-    setSeamAll({ done: 0, total: slides.length });
-    try {
-      const r = await seams.analyseAll(
-        slides.map((s) => s.id),
-        (done, total) => setSeamAll({ done, total }),
-      );
-      setSeamAll(null);
-      const okCount = r.measured - r.failed.length;
-      toastMsg(
-        r.failed.length
-          ? {
-              title: `已分析 ${okCount} 例，${r.failed.length} 例失败`,
-              desc: "失败的切片下次打开时会再试一次，也可以在接缝面板里手动「重新分析」",
-              variant: "error",
-              duration: 8000,
-            }
-          : {
-              title: `已分析 ${r.measured} 例`,
-              desc: `${r.withSeams} 例存在照片重叠，已应用校正；其余未测到重叠`,
-              variant: "success",
-            },
-      );
-    } catch (e) {
-      setSeamAll(null);
-      toastError(`批量分析失败：${String(e)}`);
-    }
-  }, [seamAll, seamBusy, slides, seams.analyseAll, toastError, toastMsg]);
+  }, [info?.id, info?.key, activeId, defaultZoom, views.ready]);
 
   /** Tile batches could not be read - typically the data folder went away. */
   const onTileError = useCallback(
@@ -464,77 +621,166 @@ export default function App() {
       if (side === "L") {
         setView({ vp, size });
         const v = leftRef.current;
-        const id = infoRef.current?.id;
-        if (v && id && vp.scale > 0.001) {
+        const key = infoRef.current?.key;
+        if (v && key && vp.scale > 0.001) {
           const c = v.getCenter();
-          views.remember(id, { cx: c.x, cy: c.y, scale: vp.scale });
+          views.remember(key, { cx: c.x, cy: c.y, scale: vp.scale });
         }
+      } else {
+        setRightView({ vp, size });
       }
-      if (!dual || syncGuard.current === side) return;
-      // Mirror the view: the same zoom, and the same relative position of
-      // the viewport centre on the other slide. Works both ways.
-      const src = side === "L" ? infoRef.current : rightInfoRef.current;
+      const now = performance.now();
+      if (now < guardRef.current[side]) return;
+      if (!dualRef.current || !lockedRef.current) return;
+      const reg = registrationRef.current;
+      if (!reg) return;
+      const srcInfo = side === "L" ? infoRef.current : rightInfoRef.current;
       const dstInfo = side === "L" ? rightInfoRef.current : infoRef.current;
       const dst = side === "L" ? rightRef.current : leftRef.current;
-      if (!src || !dstInfo || !dst || !(src.width > 0) || !(src.height > 0)) return;
-      const nx = (size.w / 2 - vp.tx) / vp.scale / src.width;
-      const ny = (size.h / 2 - vp.ty) / vp.scale / src.height;
-      const rs = dst.getSize();
-      syncGuard.current = side === "L" ? "R" : "L";
-      dst.setViewport({
-        scale: vp.scale,
-        tx: rs.w / 2 - nx * dstInfo.width * vp.scale,
-        ty: rs.h / 2 - ny * dstInfo.height * vp.scale,
-      });
-      // The moved pane reports its view on its next frame; ignore that one.
-      requestAnimationFrame(() => {
-        syncGuard.current = null;
-      });
+      if (!srcInfo || !dstInfo || !dst) return;
+      // Slide-space registration: the right pane's centre/scale/angle are a
+      // fixed affine relation of the left pane's viewport, and vice versa.
+      const c = screenToLayer0(vp, size.w / 2, size.h / 2);
+      const angle = vp.angle ?? 0;
+      const dstCenter: Pt =
+        side === "L" ? { x: c.x + reg.dx, y: c.y + reg.dy } : { x: c.x - reg.dx, y: c.y - reg.dy };
+      const dstScale = side === "L" ? vp.scale * reg.scaleRatio : vp.scale / reg.scaleRatio;
+      const dstAngle = side === "L" ? angle + reg.angleDelta : angle - reg.angleDelta;
+      // Latch the target pane: onView can be throttled by up to 90ms.
+      guardRef.current[side === "L" ? "R" : "L"] = now + 150;
+      dst.setCenter(dstCenter, dstScale, dstAngle);
     },
-    [dual, views.remember],
+    [views.remember],
   );
 
+  const toggleDualLock = () => {
+    if (dualLocked) {
+      setDualLocked(false);
+      lockedRef.current = false;
+      return;
+    }
+    const lv = leftRef.current;
+    const rv = rightRef.current;
+    if (!lv || !rv) return;
+    const lvp = lv.getViewport();
+    const rvp = rv.getViewport();
+    const lc = lv.getCenter();
+    const rc = rv.getCenter();
+    const reg: Registration = {
+      dx: rc.x - lc.x,
+      dy: rc.y - lc.y,
+      scaleRatio: rvp.scale / (lvp.scale || 1),
+      angleDelta: (rvp.angle ?? 0) - (lvp.angle ?? 0),
+    };
+    registrationRef.current = reg;
+    setRegistration(reg);
+    lockedRef.current = true;
+    setDualLocked(true);
+  };
+
+  const resetDualAlignment = () => {
+    const li = infoRef.current;
+    const ri = rightInfoRef.current;
+    const lv = leftRef.current;
+    const rv = rightRef.current;
+    if (!li || !ri || !lv || !rv) return;
+    const ls = lv.getSize();
+    const rs = rv.getSize();
+    if (!(ls.w > 0 && ls.h > 0 && rs.w > 0 && rs.h > 0)) return;
+    const lbox: Rect = { x: li.bbox[0], y: li.bbox[1], w: li.bbox[2], h: li.bbox[3] };
+    const rbox: Rect = { x: ri.bbox[0], y: ri.bbox[1], w: ri.bbox[2], h: ri.bbox[3] };
+    const common = Math.min(fitScale(ls.w, ls.h, lbox, 24), fitScale(rs.w, rs.h, rbox, 24));
+    const lc: Pt = { x: lbox.x + lbox.w / 2, y: lbox.y + lbox.h / 2 };
+    const rc: Pt = { x: rbox.x + rbox.w / 2, y: rbox.y + rbox.h / 2 };
+    const now = performance.now();
+    guardRef.current.L = now + 150;
+    guardRef.current.R = now + 150;
+    lv.resetTransform();
+    rv.resetTransform();
+    lv.setCenter(lc, common, 0);
+    rv.setCenter(rc, common, 0);
+    const reg: Registration = { dx: rc.x - lc.x, dy: rc.y - lc.y, scaleRatio: 1, angleDelta: 0 };
+    registrationRef.current = reg;
+    setRegistration(reg);
+  };
+
   const jumpTo = (x: number, y: number) => {
-    const v = leftRef.current;
+    const v = viewerFor(focusedSide);
     if (!v) return;
     const vp = v.getViewport();
-    const s = v.getSize();
-    v.setViewport({ scale: vp.scale, tx: s.w / 2 - x * vp.scale, ty: s.h / 2 - y * vp.scale });
+    v.setCenter({ x, y }, vp.scale);
   };
 
   /* ------------------------------------------------------------- export */
 
-  const doExport = useCallback(
-    async (rect: Rect | null) => {
-      const v = leftRef.current;
-      const meta = infoRef.current;
+  const openExportDialog = useCallback(() => {
+    setMarqueeMode(false);
+    setExportInitialScope(marqueeL0 ? "marquee" : "view");
+    setExportOpen(true);
+  }, [marqueeL0]);
+
+  const onShot = useCallback(
+    (mode: "view" | "rect") => {
+      if (mode === "view") openExportDialog();
+      else {
+        setExportInitialScope("view");
+        setMarqueeMode(true);
+        setMarquee(null);
+      }
+    },
+    [openExportDialog],
+  );
+
+  const handleExportDialog = useCallback(
+    async (options: ExportDialogOptions) => {
+      const side = focusedSide;
+      const v = side === "L" ? leftRef.current : rightRef.current;
+      const meta = side === "L" ? infoRef.current : rightInfoRef.current;
       if (!v || !meta) return;
       setBusy(true);
       try {
-        // Marquee rects are screen pixels; exports work in layer-0 pixels.
-        const r = rect
-          ? (() => {
-              const vp = v.getViewport();
-              const a = screenToLayer0(vp, rect.x, rect.y);
-              const b = screenToLayer0(vp, rect.x + rect.w, rect.y + rect.h);
-              return { x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y };
-            })()
-          : null;
-        const blob = await v.exportImage(r);
-        if (!blob) {
-          toastError("导出失败：没能生成图像（区域可能太大）");
+        const rect = options.scope === "marquee" ? marqueeL0 : null;
+        if (options.scope === "marquee" && !rect) {
+          toastError("没有可用的框选区域，请重新框选");
           return;
         }
-        const lvl = status.level;
-        const cx = r ? Math.round(r.x) : Math.max(0, Math.round(status.x));
-        const cy = r ? Math.round(r.y) : Math.max(0, Math.round(status.y));
-        const base = `${[meta.case_no, meta.tooth, meta.site].filter((s) => !!s).join("-") || "slide"}_L${lvl}_${cx}_${cy}`;
+        const blob = await v.exportImage({
+          rect,
+          targetLevel: options.targetLevel,
+          format: options.format,
+          includeOverlays: options.includeOverlays,
+          includeScaleBar: options.includeScaleBar,
+        });
+        if (!blob) {
+          toastError("导出失败：没能生成图像（区域可能超过 2500 万像素，请缩小框选范围或选择更低倍率）");
+          return;
+        }
+        if (options.action === "clipboard") {
+          try {
+            await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+            toastMsg({ title: "已复制到剪贴板", variant: "success" });
+          } catch (e) {
+            toastError(`复制到剪贴板失败：${String(e)}`);
+          }
+          return;
+        }
+        const ext = options.format === "jpeg" ? "jpg" : "png";
+        const dental = [meta.case_no, meta.tooth, meta.site].filter((s) => !!s).join("-");
+        const origin = rect
+          ? { x: Math.round(rect.x), y: Math.round(rect.y) }
+          : (() => {
+              const c = v.getCenter();
+              return { x: Math.max(0, Math.round(c.x)), y: Math.max(0, Math.round(c.y)) };
+            })();
+        const base = `${dental || meta.name || "slide"}_L${options.targetLevel}_${origin.x}_${origin.y}`;
         const path = await save({
-          defaultPath: `${base}.png`,
-          filters: [{ name: "PNG 图像", extensions: ["png"] }],
+          defaultPath: `${base}.${ext}`,
+          filters: [
+            { name: options.format === "jpeg" ? "JPEG 图像" : "PNG 图像", extensions: [ext] },
+          ],
         });
         if (!path) return;
-        // Ship the PNG as base64: a JSON number array for a multi-MB PNG
+        // Ship bytes as base64: a JSON number array for a multi-MB image
         // would stall the IPC for seconds.
         const dataUrl = await new Promise<string>((res, rej) => {
           const fr = new FileReader();
@@ -543,48 +789,147 @@ export default function App() {
           fr.readAsDataURL(blob);
         });
         const saved = await saveExport(path, dataUrl.slice(dataUrl.indexOf(",") + 1));
-        toastMsg({ title: "截图已导出", desc: saved, variant: "success" });
+        toastMsg({ title: "图像已导出", desc: saved, variant: "success" });
+        setExportOpen(false);
       } catch (e) {
         toastError(`导出失败：${String(e)}`);
       } finally {
         setBusy(false);
       }
     },
-    [status.level, status.x, status.y, toastError, toastMsg],
+    [focusedSide, marqueeL0, toastError, toastMsg],
   );
 
-  const onShot = (mode: "view" | "rect") => {
-    if (mode === "view") void doExport(null);
-    else {
-      setMarqueeMode(true);
-      setMarquee(null);
+  /* ------------------------------------------------------- files & recents */
+
+  const pushRecent = useCallback((path: string) => {
+    setRecent((prev) => {
+      const next = [path, ...prev.filter((p) => p !== path)].slice(0, 8);
+      try {
+        localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+      } catch {
+        /* storage full or unavailable: recents are only a convenience */
+      }
+      return next;
+    });
+  }, []);
+
+  const openSlidePath = useCallback(
+    async (path: string) => {
+      try {
+        const meta = await openSlideFile(path);
+        setExtraSlides((prev) => [meta, ...prev.filter((s) => s.id !== meta.id)]);
+        setActiveId(meta.id);
+        pushRecent(path);
+        return meta;
+      } catch (e) {
+        toastError(`无法打开切片文件：${String(e)}`);
+        return null;
+      }
+    },
+    [pushRecent, toastError],
+  );
+
+  const pickSlideFile = useCallback(async () => {
+    try {
+      const path = await open({
+        multiple: false,
+        title: "打开切片文件",
+        filters: [{ name: "数字病理切片", extensions: SLIDE_EXTENSIONS }],
+      });
+      if (typeof path === "string" && path) void openSlidePath(path);
+    } catch (e) {
+      toastError(`无法打开文件对话框：${String(e)}`);
     }
-  };
+  }, [openSlidePath, toastError]);
+
+  const handleDropPaths = useCallback(
+    async (paths: string[]) => {
+      if (!paths.length) return;
+      for (const p of paths) {
+        if (isSlideFile(p)) {
+          await openSlidePath(p);
+          return;
+        }
+      }
+      // Not a supported slide file: treat it as a data directory.
+      setRoot(paths[0]);
+      setActiveId(null);
+      setExtraSlides([]);
+    },
+    [openSlidePath],
+  );
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    try {
+      void getCurrentWebview()
+        .onDragDropEvent((event) => {
+          const p = event.payload;
+          if (p.type === "enter" || p.type === "over") setDragOver(true);
+          else if (p.type === "leave") setDragOver(false);
+          else if (p.type === "drop") {
+            setDragOver(false);
+            void handleDropPaths(p.paths ?? []);
+          }
+        })
+        .then((un) => {
+          if (disposed) un();
+          else unlisten = un;
+        })
+        .catch(() => undefined);
+    } catch {
+      /* not running inside Tauri */
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [handleDropPaths]);
 
   /* ---------------------------------------------------------- annotate */
 
-  const editText = (id: string) => {
-    setTextDlg({ id });
-    setTextVal(annotations.list.find((a) => a.id === id)?.text ?? "");
+  const editTextFor = (side: Side, id: string) => {
+    setTextDlg({ side, id });
+    const target = annotations.getList(keyOf(side)).find((a) => a.id === id);
+    if (target && target.type === "count") setTextVal(target.label ?? "");
+    else setTextVal(target?.text ?? "");
+  };
+
+  const requestTextFor = (side: Side, p: Pt) => {
+    setTextDlg({ side, at: p });
+    setTextVal("");
   };
 
   const submitText = () => {
     const val = textVal.trim();
-    if (val && textDlg?.id) {
-      const target = annotations.list.find((a) => a.id === textDlg.id);
-      // a shape's caption is optional: an empty one removes it
-      annotations.patch(textDlg.id, { text: target && target.type !== "text" ? val || undefined : val });
-    } else if (val && textDlg?.at) {
-      const made = annotations.add({
-        type: "text",
-        points: [textDlg.at],
-        text: val,
-        color: accentInk,
-        size: 15,
-        slide: activeId || "",
-        level: status.level,
-      });
-      if (made) setSelectedId(made.id);
+    const side = textDlg?.side ?? "L";
+    const key = keyOf(side);
+    const meta = metaOf(side);
+    if (key && meta) {
+      if (textDlg?.id) {
+        const target = annotations.getList(key).find((a) => a.id === textDlg.id);
+        if (target && target.type === "count") {
+          annotations.patchFor(key, target.id, { label: val || undefined });
+        } else if (target && target.type !== "text") {
+          // a shape's caption is optional: an empty one clears it
+          annotations.patchFor(key, target.id, { text: val || undefined });
+        } else if (val) {
+          annotations.patchFor(key, textDlg.id, { text: val });
+        }
+      } else if (val && textDlg?.at) {
+        const made = annotations.addFor(key, {
+          type: "text",
+          points: [textDlg.at],
+          text: val,
+          color: accentInk,
+          size: 15,
+          slide: meta.id,
+          level: statusOf(side).level,
+        });
+        if (made) selectForSide(side, made.id);
+      }
     }
     setTextDlg(null);
     setTextVal("");
@@ -592,10 +937,17 @@ export default function App() {
   };
 
   const confirmClearAnnotations = () => {
-    const n = annotations.list.length;
-    annotations.clear();
+    const side = focusedSide;
+    const meta = metaOf(side);
+    const key = keyOf(side);
+    if (!meta || !key) {
+      setConfirmClear(false);
+      return;
+    }
+    const n = annotations.getList(key).length;
+    annotations.clearFor(key);
     setConfirmClear(false);
-    setSelectedId(null);
+    selectForSide(side, null);
     toastMsg({ title: `已清除 ${n} 条标注`, desc: "本次会话内可按 Ctrl+Z 撤销", variant: "info" });
   };
 
@@ -607,6 +959,8 @@ export default function App() {
    */
   const onKey = useRef<(e: KeyboardEvent, down: boolean) => void>(() => undefined);
   onKey.current = (e, down) => {
+    // IME composition sends keys that belong to the candidate window, not shortcuts.
+    if (e.isComposing || e.keyCode === 229) return;
     const t = e.target as HTMLElement | null;
     const typing = !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable);
 
@@ -647,34 +1001,49 @@ export default function App() {
           return;
         case "0":
           e.preventDefault();
-          leftRef.current?.fit();
+          focusedViewer()?.fit();
           return;
         case "=":
         case "+":
           e.preventDefault();
-          leftRef.current?.zoomBy(1.35);
+          focusedViewer()?.zoomBy(1.35);
           return;
         case "-":
         case "_":
           e.preventDefault();
-          leftRef.current?.zoomBy(1 / 1.35);
+          focusedViewer()?.zoomBy(1 / 1.35);
           return;
         default:
           return;
       }
     }
 
+    // Shift+0 clears rotation and flips on the focused pane.
+    if ((e.code === "Digit0" && e.shiftKey) || e.key === ")") {
+      e.preventDefault();
+      focusedViewer()?.resetTransform();
+      return;
+    }
+
     switch (e.key) {
       case "+":
       case "=":
-        leftRef.current?.zoomBy(1.35);
+        focusedViewer()?.zoomBy(1.35);
         break;
       case "-":
       case "_":
-        leftRef.current?.zoomBy(1 / 1.35);
+        focusedViewer()?.zoomBy(1 / 1.35);
         break;
       case "0":
-        leftRef.current?.fit();
+        focusedViewer()?.fit();
+        break;
+      case "[":
+        e.preventDefault();
+        focusedViewer()?.rotateBy(-90);
+        break;
+      case "]":
+        e.preventDefault();
+        focusedViewer()?.rotateBy(90);
         break;
       case "f":
       case "F": {
@@ -685,14 +1054,8 @@ export default function App() {
       /* tools: pressing the active tool's key returns to panning */
       case "m":
       case "M":
-        if (!((infoRef.current?.mpp ?? 0) > 0)) {
+        if (!((metaOf(focusedSide)?.mpp ?? 0) > 0)) {
           toastMsg({ title: "这张切片没有比例标定，无法测量距离", variant: "info" });
-          break;
-        }
-        // the toolbar button is disabled meanwhile; a line drawn before the
-        // photo boundaries are known would sit on the wrong cells afterwards
-        if (seamAnalyzing) {
-          toastMsg({ title: "接缝分析中，几秒后就可以测量", variant: "info" });
           break;
         }
         setTool((cur) => (cur === "measure" ? "pan" : "measure"));
@@ -713,13 +1076,37 @@ export default function App() {
       case "P":
         setTool((cur) => (cur === "freehand" ? "pan" : "freehand"));
         break;
+      case "g":
+      case "G":
+        setTool((cur) => (cur === "polygon" ? "pan" : "polygon"));
+        break;
+      case "o":
+      case "O":
+        setTool((cur) => (cur === "ellipse" ? "pan" : "ellipse"));
+        break;
+      case "l":
+      case "L":
+        setTool((cur) => (cur === "polyline" ? "pan" : "polyline"));
+        break;
+      case "n":
+      case "N":
+        setTool((cur) => (cur === "angle" ? "pan" : "angle"));
+        break;
+      case "c":
+      case "C":
+        setTool((cur) => (cur === "count" ? "pan" : "count"));
+        break;
+      case "i":
+      case "I":
+        if (metaOf(focusedSide)) setInfoOpen((v) => !v);
+        break;
       case "h":
       case "H":
         setTool("pan");
         break;
       case "v":
       case "V":
-        setDual((d) => !d);
+        toggleDual();
         break;
       /* panning with the arrow keys */
       case "ArrowLeft":
@@ -727,7 +1114,7 @@ export default function App() {
       case "ArrowUp":
       case "ArrowDown": {
         e.preventDefault();
-        const v = leftRef.current;
+        const v = focusedViewer();
         if (!v) break;
         const step = e.shiftKey ? 160 : 48;
         const vp = v.getViewport();
@@ -738,30 +1125,35 @@ export default function App() {
       }
       /* Escape backs out of one thing at a time, innermost first */
       case "Escape":
-        if (probe) setProbe(null);
-        else if (textDlg) {
+        if (autoCountDrawMode) {
+          setAutoCountDrawMode(false);
+          setTool("pan");
+        } else if (autoCount) {
+          closeAutoCount();
+        } else if (textDlg) {
           setTextDlg(null);
           setTextVal("");
           setTool("pan");
         } else if (confirmClear) setConfirmClear(false);
         else if (helpOpen) setHelpOpen(false);
         else if (settingsOpen) setSettingsOpen(false);
-        else if (seamPick) setSeamPick(false);
+        else if (infoOpen) setInfoOpen(false);
+        else if (exportOpen) setExportOpen(false);
         else {
           setMarqueeMode(false);
           setMarquee(null);
-          setSelectedId(null);
+          setMarqueeL0(null);
+          selectForSide(focusedSide, null);
           setTool("pan");
-          leftRef.current?.cancel();
+          focusedViewer()?.cancel();
         }
         break;
       case "Delete":
       case "Backspace":
+        // Delete only touches an explicitly selected annotation; never the last one by default.
         if (selectedId) {
-          annotations.remove(selectedId);
-          setSelectedId(null);
-        } else {
-          annotations.removeLast();
+          annotations.removeFor(keyOf(focusedSide), selectedId);
+          selectForSide(focusedSide, null);
         }
         break;
     }
@@ -788,31 +1180,161 @@ export default function App() {
   /* --------------------------------------------------------------- data */
 
   const pickRoot = async () => {
-    const dir = await open({ directory: true, multiple: false, title: "选择 MIRAX 数据目录" });
+    const dir = await open({ directory: true, multiple: false, title: "选择切片数据目录" });
     if (typeof dir === "string") {
       setRoot(dir);
       setActiveId(null);
+      setExtraSlides([]);
     }
   };
 
   const bar = useMemo(
     () =>
       // without a recorded scale there is no honest length to show
-      info && info.mpp > 0 && view.size.w > 0 ? niceScaleBar(view.vp.scale, info.mpp) : null,
-    [info, view],
+      focusedInfo && focusedInfo.mpp > 0 && focusedView.size.w > 0
+        ? niceScaleBar(focusedView.vp.scale, focusedInfo.mpp)
+        : null,
+    [focusedInfo, focusedView],
   );
-  const leftLevels = useMemo(() => info?.levels.map((l) => l.level) ?? [], [info]);
-  const rightLevels = useMemo(() => rightInfo?.levels.map((l) => l.level) ?? [], [rightInfo]);
-  const rightOptions = slides.map((s) => ({
-    value: s.id,
-    label: [s.case_no, s.tooth, s.site].filter((x) => !!x).join(" · "),
-  }));
+  const viewRegionL0 = useMemo(() => {
+    if (focusedView.size.w <= 0 || focusedView.size.h <= 0) return null;
+    const r = visibleLayer0(focusedView.vp, focusedView.size.w, focusedView.size.h);
+    return { w: r.w, h: r.h };
+  }, [focusedView]);
+  const marqueeRegionL0 = useMemo(
+    () => (marqueeL0 ? { w: marqueeL0.w, h: marqueeL0.h } : null),
+    [marqueeL0],
+  );
+  const rightOptions = allSlides.map((s) => {
+    const dental = [s.case_no, s.tooth, s.site].filter((x) => !!x).join(" · ");
+    return { value: s.id, label: dental ? `${s.name} · ${dental}` : s.name };
+  });
   const levelBias = quality === "ultra" ? 8 : quality === "high" ? 1 : 0;
+
+  /* --------------------------------------------------------- annotations */
+
+  const activeMpp = focusedInfo?.mpp ?? 0;
+  const panelItems = useMemo(
+    () =>
+      focusedList.map((a) => ({
+        id: a.id,
+        type: a.type,
+        label: a.label,
+        text: a.text,
+        category: a.category,
+        color: a.color,
+        hidden: a.hidden,
+        summary: annotationMetrics(a, activeMpp).summary,
+      })),
+    [focusedList, activeMpp],
+  );
+  const panelCounts = useMemo(() => countSummary(focusedList), [focusedList]);
+  const textDlgTarget = textDlg?.id
+    ? annotations.getList(keyOf(textDlg.side)).find((a) => a.id === textDlg.id)
+    : undefined;
+
+  const jumpToAnnotation = useCallback(
+    (id: string) => {
+      const a = annotations.getList(keyOf(focusedSide)).find((x) => x.id === id);
+      const v = viewerFor(focusedSide);
+      if (!a || !v) return;
+      const b = annotationBounds(a);
+      const vp = v.getViewport();
+      v.setCenter({ x: b.cx, y: b.cy }, vp.scale);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [annotations, focusedSide, activeKey, rightKey],
+  );
+
+  const exportCsv = useCallback(async () => {
+    const side = focusedSide;
+    const meta = side === "L" ? infoRef.current : rightInfoRef.current;
+    if (!meta) return;
+    try {
+      const path = await save({
+        defaultPath: `${meta.name || "slide"}_measurements.csv`,
+        filters: [{ name: "CSV 表格", extensions: ["csv"] }],
+      });
+      if (!path) return;
+      const saved = await saveTextExport(
+        path,
+        annotationsToCsv(annotations.getList(side === "L" ? activeKey : rightKey), meta.name || "slide", meta.mpp ?? 0),
+      );
+      toastMsg({ title: "CSV 已导出", desc: saved, variant: "success" });
+    } catch (e) {
+      toastError(`CSV 导出失败：${String(e)}`);
+    }
+  }, [activeKey, annotations, focusedSide, rightKey, toastError, toastMsg]);
+
+  const exportGeoJson = useCallback(async () => {
+    const side = focusedSide;
+    const meta = side === "L" ? infoRef.current : rightInfoRef.current;
+    if (!meta) return;
+    try {
+      const path = await save({
+        defaultPath: `${meta.name || "slide"}_annotations.geojson`,
+        filters: [{ name: "GeoJSON", extensions: ["geojson", "json"] }],
+      });
+      if (!path) return;
+      const json = annotationsToGeoJson(annotations.getList(side === "L" ? activeKey : rightKey), {
+        slideName: meta.name || "slide",
+        slideKey: meta.key,
+        mpp: meta.mpp ?? 0,
+      });
+      const saved = await saveTextExport(path, json);
+      toastMsg({ title: "GeoJSON 已导出", desc: saved, variant: "success" });
+    } catch (e) {
+      toastError(`GeoJSON 导出失败：${String(e)}`);
+    }
+  }, [activeKey, annotations, focusedSide, rightKey, toastError, toastMsg]);
+
+  const importGeoJsonFile = useCallback(
+    async (file: File) => {
+      const key = focusedSide === "L" ? activeKey : rightKey;
+      if (!key) {
+        toastError("请先打开一张切片再导入标注");
+        return;
+      }
+      try {
+        const text = await file.text();
+        const { annotations: imported, warnings } = geoJsonToAnnotations(text, key);
+        if (imported.length) annotations.addManyFor(key, imported);
+        if (imported.length > 0) {
+          toastMsg({
+            title: `已导入 ${imported.length} 条标注`,
+            desc: warnings.length
+              ? `有 ${warnings.length} 条警告：${warnings.slice(0, 2).join("；")}`
+              : undefined,
+            variant: warnings.length ? "default" : "success",
+            duration: warnings.length ? 8000 : 4200,
+          });
+        } else {
+          toastError(warnings[0] ? `导入失败：${warnings[0]}` : "文件中没有可导入的标注");
+        }
+      } catch (e) {
+        toastError(`导入失败：${String(e)}`);
+      }
+    },
+    [activeKey, annotations, focusedSide, rightKey, toastError, toastMsg],
+  );
+
+  const renameAnnotation = useCallback(
+    (id: string, label: string) => {
+      const side = focusedSide;
+      const key = side === "L" ? activeKey : rightKey;
+      const target = annotations.getList(key).find((a) => a.id === id);
+      if (!target || !key) return;
+      if (target.type === "text") annotations.patchFor(key, id, { text: label || undefined });
+      else annotations.patchFor(key, id, { label: label || undefined });
+    },
+    [activeKey, annotations, focusedSide, rightKey],
+  );
 
   /* --------------------------------------------------------------- view */
 
   const viewer = (side: Side) => {
-    const meta = side === "L" ? info : rightInfo;
+    // Never render stale info while the newly selected slide is still loading (F1).
+    const meta = side === "L" ? (info && info.id === activeId ? info : null) : rightInfo;
     if (!meta) {
       if (side === "R") return <Opening label="正在打开切片…" />;
       if (infoError) {
@@ -828,7 +1350,7 @@ export default function App() {
         );
       }
       // nothing to open at all: the welcome card takes over
-      if (booted && loaded && slides.length === 0) return null;
+      if (booted && loaded && allSlides.length === 0) return null;
       return <Opening label={!booted || loading ? "正在读取切片库…" : "正在打开切片…"} />;
     }
     const common = {
@@ -840,36 +1362,36 @@ export default function App() {
       tileH: meta.tile_h,
       gridW: meta.grid_w,
       gridH: meta.grid_h,
-      seamTable: tableOf(seams.cfg, meta.id),
       levelBias,
       forcePan: spacePan,
       onTileError,
       color: accentInk,
     } as const;
-    const levels = (side === "L" ? leftLevels : rightLevels) as number[];
     if (side === "R") {
-      // The right pane is for comparing: it pans and zooms like the left one,
-      // with the same stitch correction and quality, but measuring and
-      // annotating happen on the left.
       return (
         <ViewerCanvas
           key={`R-${meta.id}`}
           ref={rightRef}
           slideId={meta.id}
-          levels={levels}
+          levels={meta.levels}
           {...common}
-          seamPick={false}
-          tool="pan"
-          annotations={[]}
-          selectedId={null}
-          onStatus={() => undefined}
+          tool={tool}
+          annotations={annotations.getList(rightKey)}
+          selectedId={selectedBySide.R}
+          allHidden={allHidden}
+          activeColor={accentInk}
+          countCategory={countCategory}
+          adjustments={adjustmentsBySide.R}
+          onStatus={setRightStatus}
           onView={(vp, size) => handleView("R", vp, size)}
-          onAddAnnotation={noop}
-          onUpdateAnnotation={noop}
-          onRemoveAnnotation={noop}
-          onSelect={noop}
-          onTextRequest={noop}
-          onEditText={noop}
+          onAddAnnotation={(a) => addAnnotationFor("R", a)}
+          onUpdateAnnotation={(id, p) => annotations.patchFor(rightKey, id, p)}
+          onRemoveAnnotation={(id) => annotations.removeFor(rightKey, id)}
+          onSelect={(id) => selectForSide("R", id)}
+          onTextRequest={(p) => requestTextFor("R", p)}
+          onEditText={(id) => editTextFor("R", id)}
+          previewCells={autoCount?.side === "R" ? autoCountResult?.cells ?? null : null}
+          onAutoCountAnnotation={(id) => startAutoCountForAnnotation("R", id)}
         />
       );
     }
@@ -878,24 +1400,25 @@ export default function App() {
         key={meta.id}
         ref={leftRef}
         slideId={meta.id}
-        levels={levels}
+        levels={meta.levels}
         {...common}
-        seamPick={seamPick}
-        onSeamPick={(axis, idx, lvl, at) => void onSeamPickAt(axis, idx, lvl, at)}
         tool={tool}
-        annotations={annotations.list}
-        selectedId={selectedId}
+        annotations={annotations.getList(activeKey)}
+        selectedId={selectedBySide.L}
+        allHidden={allHidden}
+        activeColor={accentInk}
+        countCategory={countCategory}
+        adjustments={adjustmentsBySide.L}
         onStatus={setStatus}
         onView={(vp, size) => handleView("L", vp, size)}
-        onAddAnnotation={annotations.add}
-        onUpdateAnnotation={annotations.patch}
-        onRemoveAnnotation={annotations.remove}
-        onSelect={setSelectedId}
-        onTextRequest={(p) => {
-          setTextDlg({ at: p });
-          setTextVal("");
-        }}
-        onEditText={editText}
+        onAddAnnotation={(a) => addAnnotationFor("L", a)}
+        onUpdateAnnotation={(id, p) => annotations.patchFor(activeKey, id, p)}
+        onRemoveAnnotation={(id) => annotations.removeFor(activeKey, id)}
+        onSelect={(id) => selectForSide("L", id)}
+        onTextRequest={(p) => requestTextFor("L", p)}
+        onEditText={(id) => editTextFor("L", id)}
+        previewCells={autoCount?.side === "L" ? autoCountResult?.cells ?? null : null}
+        onAutoCountAnnotation={(id) => startAutoCountForAnnotation("L", id)}
       />
     );
   };
@@ -912,11 +1435,15 @@ export default function App() {
           theme={resolved}
           onToggleTheme={toggle}
           onOpenHelp={openHelp}
+          onOpenInfo={() => setInfoOpen(true)}
+          onToggleAnnotations={() => setPanelOpen((v) => !v)}
+          annotationsOpen={panelOpen}
+          annotationCount={focusedList.length}
         />
 
         <div className="flex min-h-0 flex-1">
           <SlideList
-            slides={slides}
+            slides={allSlides}
             skipped={skipped}
             activeId={activeId}
             root={root}
@@ -927,32 +1454,106 @@ export default function App() {
             onOpenSettings={openSettings}
             onOpenHelp={openHelp}
             onReload={() => void reload()}
+            onOpenFile={() => void pickSlideFile()}
+            recent={recent}
+            onOpenRecent={(p) => void openSlidePath(p)}
           />
 
           <main className="relative flex min-w-0 flex-1 flex-col">
             <div className="relative min-h-0 flex-1 overflow-hidden bg-background">
               {dual ? (
-                <SplitPane
-                  left={<div className="relative h-full w-full">{viewer("L")}</div>}
-                  right={
-                    <div className="relative h-full w-full border-l border-border">
-                      {viewer("R")}
-                      <div className="absolute left-2 top-2 z-20 w-[190px]">
-                        <SpringSelect
-                          options={rightOptions}
-                          value={rightId ?? undefined}
-                          onChange={setRightId}
-                          label=""
-                        />
+                <>
+                  <SplitPane
+                    left={
+                      <div
+                        className="relative h-full w-full"
+                        onPointerDownCapture={() => setFocusedSide("L")}
+                      >
+                        {viewer("L")}
+                        <div className="pointer-events-none absolute left-2 top-2 z-20 flex max-w-[45%] items-center gap-1.5 rounded-md border border-border bg-[color-mix(in_srgb,var(--bg-panel)_86%,transparent)] px-2 py-1 text-[11px] text-muted-foreground backdrop-blur-[12px]">
+                          <span
+                            className={
+                              "h-1.5 w-1.5 shrink-0 rounded-full " +
+                              (focusedSide === "L" ? "bg-primary" : "bg-tertiary/50")
+                            }
+                          />
+                          <span className="truncate text-foreground">{info?.name ?? "左侧"}</span>
+                        </div>
                       </div>
-                    </div>
-                  }
-                />
+                    }
+                    right={
+                      <div
+                        className="relative h-full w-full border-l border-border"
+                        onPointerDownCapture={() => setFocusedSide("R")}
+                      >
+                        {viewer("R")}
+                        <div className="absolute left-2 top-2 z-20 flex items-center gap-1.5">
+                          <div className="w-[190px]">
+                            <SpringSelect
+                              options={rightOptions}
+                              value={rightId ?? undefined}
+                              onChange={(id) => {
+                                setRightId(id);
+                                setFocusedSide("R");
+                              }}
+                              label=""
+                            />
+                          </div>
+                          <span
+                            title={focusedSide === "R" ? "当前聚焦" : undefined}
+                            className={
+                              "h-2 w-2 rounded-full border border-border " +
+                              (focusedSide === "R" ? "bg-primary" : "bg-transparent")
+                            }
+                          />
+                        </div>
+                      </div>
+                    }
+                  />
+                  <div className="absolute left-1/2 top-3 z-30 flex -translate-x-1/2 items-center gap-1 rounded-full border border-border bg-[color-mix(in_srgb,var(--bg-panel)_92%,transparent)] p-1 text-[11px] shadow-sm backdrop-blur-[12px]">
+                    <button
+                      type="button"
+                      onClick={toggleDualLock}
+                      aria-pressed={dualLocked}
+                      title={dualLocked ? "两侧按切片空间配准联动" : "两侧独立自由对齐"}
+                      className={
+                        "flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 transition-colors focus-ring " +
+                        (dualLocked
+                          ? "bg-accent-dim font-medium text-primary"
+                          : "text-muted-foreground hover:bg-surface-raised hover:text-foreground")
+                      }
+                    >
+                      {dualLocked ? (
+                        <Lock size={12} strokeWidth={1.8} />
+                      ) : (
+                        <Unlock size={12} strokeWidth={1.8} />
+                      )}
+                      {dualLocked ? "配准已锁定" : "自由对齐"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={resetDualAlignment}
+                      title="两侧组织居中并按共同缩放对齐"
+                      className="flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-muted-foreground transition-colors hover:bg-surface-raised hover:text-foreground focus-ring"
+                    >
+                      <RefreshCw size={12} strokeWidth={1.8} />
+                      重置对齐
+                    </button>
+                  </div>
+                </>
               ) : (
                 <div className="relative h-full w-full">
                   {viewer("L")}
-                  {!info && !infoError && booted && loaded && slides.length === 0 && (
-                    <Welcome error={error} hasRoot={!!root} onPickRoot={pickRoot} onRetry={() => void reload()} />
+                  {!info && !infoError && booted && loaded && allSlides.length === 0 && (
+                    <Welcome
+                      error={error}
+                      hasRoot={!!root}
+                      onPickRoot={pickRoot}
+                      onRetry={() => void reload()}
+                      onOpenFile={() => void pickSlideFile()}
+                      recent={recent}
+                      onOpenRecent={(p) => void openSlidePath(p)}
+                    />
                   )}
                 </div>
               )}
@@ -962,146 +1563,51 @@ export default function App() {
                   onDone={(r) => {
                     setMarqueeMode(false);
                     setMarquee(null);
-                    if (r && info) void doExport(r);
+                    if (!r) return;
+                    const v = viewerFor(focusedSide);
+                    if (!v || !metaOf(focusedSide)) return;
+                    // Marquee coordinates are viewport pixels; use them directly
+                    // against the focused viewer's layer-0 transform.
+                    const vp = v.getViewport();
+                    const a = screenToLayer0(vp, r.x, r.y);
+                    const b = screenToLayer0(vp, r.x + r.w, r.y + r.h);
+                    setMarqueeL0({ x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y });
+                    setExportInitialScope("marquee");
+                    setExportOpen(true);
                   }}
                   onRect={setMarquee}
                   rect={marquee}
                 />
               )}
 
-              {info && (
+              {focusedInfo && (
                 <>
                   <ToolBar
                     tool={tool}
                     onTool={setTool}
-                    onZoom={(f) => leftRef.current?.zoomBy(f)}
-                    onFit={() => leftRef.current?.fit()}
-                    onActual={() => leftRef.current?.actualSize()}
+                    onZoom={(f) => focusedViewer()?.zoomBy(f)}
+                    onFit={() => focusedViewer()?.fit()}
+                    onActual={() => focusedViewer()?.actualSize()}
                     onShot={onShot}
                     dual={dual}
-                    onDual={() => setDual((v) => !v)}
+                    onDual={toggleDual}
                     busy={busy}
-                    seamAnalyzing={seamAnalyzing}
-                    canMeasure={info.mpp > 0}
+                    canMeasure={focusedInfo.mpp > 0}
+                    countCategory={countCategory}
+                    onCountCategory={setCountCategory}
+                    onStartAutoCountRoi={startAutoCountRoiDraw}
                   />
-                  <SeamPanel
-                    open={seamOpen}
-                    onClose={() => setSeamOpen(false)}
-                    enabled={seamEnabled}
-                    onToggle={seams.toggle}
-                    level={seamLevel}
-                    mpp={info ? info.mpp : 0}
-                    measuredLevel={seamTable?.level ?? null}
-                    table={seamTable}
-                    analyzing={seamAnalyzing}
-                    busy={seamBusy}
-                    onDetect={() => void onSeamDetect()}
-                    onClear={() => {
-                      if (seams.clearSlide(info.id)) {
-                        toastMsg({ title: "已清除这张切片的接缝校正", desc: "可按 Ctrl+Z 撤销", variant: "info" });
-                      }
-                    }}
-                    onDrop={(axis, index) => seams.dropEntry(info.id, axis, index)}
-                    onApplyAll={() => void onSeamApplyAll()}
-                    allProgress={seamAll ? `分析中 ${seamAll.done}/${seamAll.total}…` : null}
-                    slideCount={slides.length}
-                    picking={seamPick}
-                    onTogglePick={() => {
-                      setSeamPick((v) => !v);
-                      setProbe(null);
-                    }}
-                    canUndo={canUndo}
-                    onUndo={undo}
-                    canRedo={canRedo}
-                    onRedo={redo}
-                  />
-                  {probe && (
-                    <div
-                      className="absolute z-40 w-[272px] rounded-xl border border-border bg-surface-raised p-2.5 shadow-[0_18px_50px_-12px_rgba(0,0,0,.5)] backdrop-blur-[14px]"
-                      style={{
-                        left: Math.max(8, Math.min(probe.at.x + 16, (view.size.w || 900) - 292)),
-                        top: Math.max(8, Math.min(probe.at.y + 16, (view.size.h || 700) - 176)),
-                      }}
-                    >
-                      <div className="flex items-center gap-1.5 text-[11.5px] font-medium">
-                        <Crosshair size={12} strokeWidth={1.8} className="text-primary" />
-                        {probe.p ? (
-                          <span>
-                            {probe.p.axis === "row" ? "行" : "列"} {probe.p.index0}
-                            <span className="ml-1.5 font-normal text-tertiary">在 L{probe.p.level} 测量</span>
-                          </span>
-                        ) : (
-                          <span>测量中…</span>
-                        )}
-                      </div>
-
-                      {!probe.p && (
-                        <div className="mt-2 flex items-center gap-1.5 text-[11px] text-tertiary">
-                          <Loader2 size={12} className="animate-spin" /> 正在比对两侧像素…
-                        </div>
-                      )}
-
-                      {probe.p && probe.p.u > 0 && (
-                        <>
-                          <div className="mt-1.5 text-[13px] font-medium tabnum">
-                            收 {probe.p.u} px
-                            {info && (
-                              <span className="ml-1.5 text-[11px] font-normal text-muted-foreground">
-                                ≈ {(probe.p.u * info.mpp).toFixed(1)} µm
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-1 text-[10.5px] leading-relaxed text-muted-foreground">
-                            接缝两侧差异{" "}
-                            <span className="tabnum">{probe.p.ratio_before.toFixed(1)}</span> →{" "}
-                            <span
-                              className={cn(
-                                "tabnum font-medium",
-                                probe.p.verdict === "ok"
-                                  ? "text-emerald-600 dark:text-emerald-400"
-                                  : "text-amber-600 dark:text-amber-400",
-                              )}
-                            >
-                              {Number.isFinite(probe.p.ratio_after) ? probe.p.ratio_after.toFixed(1) : "—"}
-                            </span>{" "}
-                            倍（1.0 = 与瓦片内部同样平滑）
-                          </div>
-                          <div className="mt-1 text-[10.5px] leading-relaxed text-tertiary">
-                            {probe.p.verdict === "ok"
-                              ? "裁剪后接缝基本消失，可以应用。"
-                              : probe.p.verdict === "weak"
-                                ? "证据偏弱：裁剪后仍有可见差异，请自行判断。"
-                                : "裁剪后仍不连续——这里的问题可能不是重复，不建议应用。"}
-                          </div>
-                        </>
-                      )}
-
-                      {probe.p && probe.p.u === 0 && (
-                        <div className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-                          这条接缝没有测到重复量（{probe.p.tested} 对瓦片）。
-                          <br />
-                          若你肉眼确认为重复，可换一条边界再试。
-                        </div>
-                      )}
-
-                      <div className="mt-2 flex items-center justify-end gap-1.5">
-                        <Button variant="ghost" size="sm" onClick={() => setProbe(null)} className="h-6 px-2 text-[11px]">
-                          取消
-                        </Button>
-                        {probe.p && probe.p.u > 0 && (
-                          <Button
-                            variant={probe.p.verdict === "bad" ? "destructive" : "primary"}
-                            size="sm"
-                            onClick={applyProbe}
-                            className="h-6 px-2 text-[11px]"
-                          >
-                            {probe.p.verdict === "ok" ? "应用" : "仍然应用"}
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                  {!dual && (
+                  <div className={"absolute left-3 z-20 " + (dual ? "top-12" : "top-3")}>
+                    <MagPresetBar
+                      objectivePower={focusedInfo.objective_power}
+                      scale={focusedStatus.scale}
+                      onZoomToScale={(s) => focusedViewer()?.zoomToScale(s)}
+                      onFit={() => focusedViewer()?.fit()}
+                      onActual={() => focusedViewer()?.actualSize()}
+                      onZoom={(f) => focusedViewer()?.zoomBy(f)}
+                    />
+                  </div>
+                  {!dual && info && (
                     <Minimap
                       slideId={info.id}
                       canvasW={info.width}
@@ -1118,36 +1624,123 @@ export default function App() {
                       <div className="text-[11px] tabnum text-muted-foreground">{formatUm(bar.um)}</div>
                     </div>
                   )}
-                  {annotations.list.length > 0 && (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="absolute right-3 top-3 z-20 h-7 gap-1.5 px-2 text-[11px] backdrop-blur-[12px]"
-                      leftIcon={<Trash2 size={12} strokeWidth={1.5} />}
-                      onClick={() => setConfirmClear(true)}
-                    >
-                      清除标注 ({annotations.list.length})
-                    </Button>
-                  )}
+                  <div className="absolute right-3 top-3 z-30 flex items-center gap-2">
+                    {focusedList.length > 0 && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-10 gap-1.5 px-2 text-[11px] backdrop-blur-[12px]"
+                        leftIcon={<Trash2 size={12} strokeWidth={1.5} />}
+                        onClick={() => setConfirmClear(true)}
+                      >
+                        清除标注 ({focusedList.length})
+                      </Button>
+                    )}
+                    <AdjustmentsPopover
+                      adjustments={adjustmentsBySide[focusedSide]}
+                      onChange={(adj) =>
+                        setAdjustmentsBySide((prev) => ({ ...prev, [focusedSide]: adj }))
+                      }
+                      angle={focusedView.vp.angle ?? 0}
+                      flipX={!!focusedView.vp.flipX}
+                      flipY={!!focusedView.vp.flipY}
+                      onRotateBy={(d) => focusedViewer()?.rotateBy(d)}
+                      onSetAngle={(d) => focusedViewer()?.setAngle(d)}
+                      onFlip={(axis) => focusedViewer()?.flip(axis)}
+                      onResetTransform={() => focusedViewer()?.resetTransform()}
+                      onResetAll={() => {
+                        setAdjustmentsBySide((prev) => ({
+                          ...prev,
+                          [focusedSide]: { ...DEFAULT_ADJUSTMENTS },
+                        }));
+                        focusedViewer()?.resetTransform();
+                      }}
+                    />
+                  </div>
                 </>
               )}
+              <AutoCountPanel
+                open={!!autoCount}
+                roiLabel={autoCount?.roiLabel ?? ""}
+                loading={autoCountLoading}
+                error={autoCountError}
+                params={autoCountParams}
+                result={autoCountResult}
+                onChangeParams={setAutoCountParams}
+                onResetParams={() => setAutoCountParams({ ...DEFAULT_AUTO_COUNT_PARAMS })}
+                onApply={applyAutoCount}
+                onClose={closeAutoCount}
+              />
             </div>
 
             <StatusBar
-              info={info}
-              status={status}
+              info={focusedInfo}
+              status={focusedStatus}
               cacheRate={cacheStats.rate}
               cacheBytes={cacheStats.bytes}
               visible={showStatus}
               showCache={showCache}
-              seamOn={seamEnabled}
-              seamHits={seamHits}
-              seamAnalyzing={seamAnalyzing}
-              onSeam={() => setSeamOpen((v) => !v)}
             />
           </main>
+
+          {panelOpen && focusedInfo && (
+            <AnnotationPanel
+              open={panelOpen}
+              onClose={() => setPanelOpen(false)}
+              items={panelItems}
+              counts={panelCounts}
+              selectedId={selectedId}
+              allHidden={allHidden}
+              onToggleAllHidden={() => setAllHidden((v) => !v)}
+              onSelect={(id) => selectForSide(focusedSide, id)}
+              onJump={jumpToAnnotation}
+              onToggleHidden={(id) => {
+                const key = keyOf(focusedSide);
+                const a = annotations.getList(key).find((x) => x.id === id);
+                if (a) annotations.patchFor(key, id, { hidden: !a.hidden });
+              }}
+              onRename={renameAnnotation}
+              onChangeColor={(id, color) => annotations.patchFor(keyOf(focusedSide), id, { color })}
+              onDelete={(id) => {
+                annotations.removeFor(keyOf(focusedSide), id);
+                if (selectedId === id) selectForSide(focusedSide, null);
+              }}
+              onClearAll={() => {
+                annotations.clearFor(keyOf(focusedSide));
+                selectForSide(focusedSide, null);
+              }}
+              onExportCsv={() => void exportCsv()}
+              onExportGeoJson={() => void exportGeoJson()}
+              onImportGeoJson={() => importInputRef.current?.click()}
+              onStartAutoCountRoi={startAutoCountRoiDraw}
+            />
+          )}
         </div>
       </div>
+
+      <input
+        ref={importInputRef}
+        type="file"
+        accept=".geojson,.json"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (file) void importGeoJsonFile(file);
+        }}
+      />
+
+      {dragOver && (
+        <div className="pointer-events-none fixed inset-0 z-[100] flex items-center justify-center bg-black/45 p-6 backdrop-blur-[2px]">
+          <div className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-white/50 bg-black/55 px-8 py-7 text-center text-white shadow-xl">
+            <FilePlus size={26} strokeWidth={1.5} />
+            <div className="text-sm font-medium">松开以打开切片文件或目录</div>
+            <div className="text-[11px] text-white/70">
+              支持的切片文件会直接打开；拖入文件夹则切换为数据目录
+            </div>
+          </div>
+        </div>
+      )}
 
       <ResizeHandles disabled={maximized} />
 
@@ -1168,7 +1761,7 @@ export default function App() {
         setQuality={setQuality}
         theme={choice}
         setTheme={setTheme}
-        annotated={annotations.list.length}
+        annotated={annotations.getList(activeKey).length + annotations.getList(rightKey).length}
         onOpenHelp={openHelp}
       />
 
@@ -1178,7 +1771,7 @@ export default function App() {
         open={confirmClear}
         onClose={() => setConfirmClear(false)}
         title="清除本切片的全部标注？"
-        subtitle={`${annotations.list.length} 条标注将被删除`}
+        subtitle={`${focusedList.length} 条标注将被删除`}
         widthClass="max-w-[380px]"
         footer={
           <>
@@ -1201,10 +1794,14 @@ export default function App() {
         onClose={() => setTextDlg(null)}
         title={
           textDlg?.id
-            ? annotations.list.find((a) => a.id === textDlg.id)?.type === "text"
+            ? textDlgTarget?.type === "text"
               ? "编辑文字标注"
-              : "编辑标注备注"
-            : "添加文字标注"
+              : textDlgTarget?.type === "count"
+                ? "编辑计数标签"
+                : "编辑标注标签 / 备注"
+            : textDlg?.side === "R"
+              ? "添加文字标注（右侧）"
+              : "添加文字标注"
         }
         subtitle="文字标注生成后可拖动位置、调整字号与颜色"
         widthClass="max-w-[360px]"
@@ -1217,7 +1814,7 @@ export default function App() {
             if (e.key === "Enter") submitText();
             if (e.key === "Escape") setTextDlg(null);
           }}
-          placeholder="备注内容…"
+          placeholder={textDlg?.id ? "标签 / 备注…" : "备注内容…"}
         />
         <div className="mt-3 flex justify-end gap-2">
           <Button variant="ghost" size="sm" onClick={() => setTextDlg(null)}>
@@ -1228,6 +1825,25 @@ export default function App() {
           </Button>
         </div>
       </MorphingDialog>
+
+      <SlideMetaModal open={infoOpen} onClose={() => setInfoOpen(false)} info={focusedInfo} />
+
+      <ExportDialog
+        open={exportOpen}
+        onClose={() => setExportOpen(false)}
+        info={focusedInfo}
+        currentLevel={focusedStatus.level}
+        currentScale={focusedStatus.scale}
+        hasMarquee={!!marqueeL0}
+        initialScope={exportInitialScope}
+        regionL0={
+          exportInitialScope === "marquee" && marqueeL0 ? marqueeRegionL0 : viewRegionL0
+        }
+        viewRegionL0={viewRegionL0}
+        marqueeRegionL0={marqueeRegionL0}
+        busy={busy}
+        onExport={(opts) => void handleExportDialog(opts)}
+      />
 
       <VelocityToast
         key={toastKey}
@@ -1289,27 +1905,33 @@ function Welcome({
   hasRoot,
   onPickRoot,
   onRetry,
+  onOpenFile,
+  recent,
+  onOpenRecent,
 }: {
   error: string | null;
   hasRoot: boolean;
   onPickRoot: () => void;
   onRetry: () => void;
+  onOpenFile: () => void;
+  recent: string[];
+  onOpenRecent: (path: string) => void;
 }) {
   return (
     <div className="flex h-full items-center justify-center p-10">
       <div className="w-[460px] rounded-xl border border-border bg-surface-raised p-7">
         <div className="mb-1.5 text-xl font-medium">TT SlideViewer</div>
         <div className="text-xs leading-relaxed text-muted-foreground">
-          选择一个包含 MIRAX 病例文件夹的数据目录。目录只读，瓦片按需读取。
+          选择一个包含切片文件的数据目录，支持 .mrxs、.svs、.ndpi、.tif 等 OpenSlide 格式。目录只读，瓦片按需读取。
         </div>
         {!hasRoot && !error && (
           <div className="mt-4 text-xs leading-relaxed text-tertiary">
-            目录下每个子文件夹是一张切片，需要包含 Index.dat 与 Slidedat.ini。
+            目录及其子文件夹中的切片文件会被自动识别；也可以直接打开单个切片文件，或把文件 / 目录拖进窗口。
           </div>
         )}
         {hasRoot && !error && (
           <div className="mt-4 text-xs leading-relaxed text-tertiary">
-            该目录下没有找到可用的切片（每个病例文件夹需要包含 Index.dat）。
+            该目录下没有找到可识别的切片文件，可以尝试直接打开单个切片文件。
           </div>
         )}
         {error && <div className="mt-4 break-all text-xs leading-relaxed text-danger">{error}</div>}
@@ -1323,12 +1945,42 @@ function Welcome({
           >
             {hasRoot ? "更换数据目录" : "选择数据目录"}
           </Button>
+          <Button
+            variant="secondary"
+            size="md"
+            className="w-full justify-center text-[13px]"
+            leftIcon={<FilePlus size={15} strokeWidth={1.5} />}
+            onClick={onOpenFile}
+          >
+            打开切片文件
+          </Button>
           {hasRoot && (
             <Button variant="secondary" size="md" className="w-full justify-center text-[13px]" onClick={onRetry}>
               重新扫描
             </Button>
           )}
         </div>
+        {recent.length > 0 && (
+          <div className="mt-5 border-t border-border pt-3">
+            <div className="mb-1.5 flex items-center gap-1.5 text-[10px] uppercase tracking-[0.08em] text-tertiary">
+              <Clock size={11} strokeWidth={1.5} />
+              最近打开
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {recent.map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  title={p}
+                  onClick={() => onOpenRecent(p)}
+                  className="max-w-full cursor-pointer truncate rounded-md border border-border bg-background px-2 py-1 text-[11px] text-secondary transition-colors hover:border-border-hover hover:text-foreground focus-ring"
+                >
+                  {baseName(p)}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

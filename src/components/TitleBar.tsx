@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AnimatePresence, motion } from "framer-motion";
-import { Keyboard, Minus, Moon, Square, Copy, Sun, X } from "lucide-react";
+import { Info, Keyboard, Minus, Moon, PanelRight, Square, Copy, Sun, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { motionTransitions } from "@/lib/motion-tokens";
 import type { ResolvedTheme } from "@/lib/theme";
@@ -13,6 +13,10 @@ interface Props {
   theme: ResolvedTheme;
   onToggleTheme: () => void;
   onOpenHelp: () => void;
+  onOpenInfo?: () => void;
+  onToggleAnnotations?: () => void;
+  annotationsOpen?: boolean;
+  annotationCount?: number;
 }
 
 const WINDOW_BUTTON_LABELS: Record<string, string> = {
@@ -21,7 +25,18 @@ const WINDOW_BUTTON_LABELS: Record<string, string> = {
   close: "关闭窗口",
 };
 
-export function TitleBar({ title, subtitle, maximized, theme, onToggleTheme, onOpenHelp }: Props) {
+export function TitleBar({
+  title,
+  subtitle,
+  maximized,
+  theme,
+  onToggleTheme,
+  onOpenHelp,
+  onOpenInfo,
+  onToggleAnnotations,
+  annotationsOpen = false,
+  annotationCount = 0,
+}: Props) {
   const win = getCurrentWindow();
   const [hover, setHover] = useState<string | null>(null);
 
@@ -81,6 +96,48 @@ export function TitleBar({ title, subtitle, maximized, theme, onToggleTheme, onO
         )}
       </div>
       <div className="ml-auto flex items-center gap-0.5">
+        {onOpenInfo && (
+          <button
+            onClick={onOpenInfo}
+            aria-label="切片信息 (I)"
+            title="切片信息 (I)"
+            className={cn(
+              "mr-0.5 flex h-8 w-8 cursor-pointer items-center justify-center rounded-md focus-ring",
+              "text-muted-foreground transition-colors duration-[120ms]",
+              "hover:bg-surface-hover hover:text-foreground",
+              hover === "info" && "bg-surface-hover text-foreground",
+            )}
+            onMouseEnter={() => setHover("info")}
+            onMouseLeave={() => setHover(null)}
+          >
+            <Info size={15} strokeWidth={1.5} />
+          </button>
+        )}
+        {onToggleAnnotations && (
+          <button
+            onClick={onToggleAnnotations}
+            aria-label="标注与测量面板"
+            aria-pressed={annotationsOpen}
+            title="标注与测量面板"
+            className={cn(
+              "relative mr-1 flex h-8 w-8 cursor-pointer items-center justify-center rounded-md focus-ring",
+              "transition-colors duration-[120ms]",
+              annotationsOpen
+                ? "bg-accent-dim text-primary"
+                : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+              hover === "annotations" && !annotationsOpen && "bg-surface-hover text-foreground",
+            )}
+            onMouseEnter={() => setHover("annotations")}
+            onMouseLeave={() => setHover(null)}
+          >
+            <PanelRight size={15} strokeWidth={1.5} />
+            {annotationCount > 0 && (
+              <span className="absolute -right-0.5 -top-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-primary px-0.5 text-[9px] font-medium leading-none tabnum text-primary-foreground">
+                {annotationCount > 99 ? "99+" : annotationCount}
+              </span>
+            )}
+          </button>
+        )}
         <button
           onClick={onOpenHelp}
           aria-label="快捷键 (F1)"

@@ -1,3 +1,6 @@
+> [!NOTE]
+> **历史归档文档（v1.2.12 – v1.3.0）**：自 **TT SlideViewer 2.0.0** 起，底层已切换为 **OpenSlide 4.0.1** 动态加载引擎，直接读取 MIRAX `StitchingIntensityLayer` 逐照片二维精确坐标，彻底根治横向重叠漂移与二维垂直错位。本文所述像素相关接缝猜测方案与 `seam.rs` / `SeamPanel` 已在 2.0.0 中移除，仅作历史演进归档保留。
+
 # 相机照片边界驱动的接缝校正
 
 > 适用：MIRAX / 3DHISTECH Pannoramic 的 `.mrxs`（`Slidedat.ini` + `Index.dat` + `Data*.dat`）

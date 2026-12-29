@@ -13,6 +13,8 @@ export interface CacheEntry {
 export class TileCache {
   private map = new Map<string, CacheEntry>();
   private bytes = 0;
+  /** Incremented by `clear()`; in-flight decodes from an older epoch are discarded. */
+  private epoch = 0;
   budget: number;
   hits = 0;
   misses = 0;
@@ -44,11 +46,18 @@ export class TileCache {
   /** Decode a JPEG tile once; a tile that fails to decode is simply not cached. */
   async put(key: string, data: Uint8Array) {
     if (this.map.has(key)) return;
+    const myEpoch = this.epoch;
     let bmp: ImageBitmap;
     try {
       const blob = new Blob([data as unknown as BlobPart], { type: "image/jpeg" });
       bmp = await createImageBitmap(blob);
     } catch {
+      return;
+    }
+    // A concurrent decode may have won the race, or the cache was cleared while
+    // this decode was pending. Free the duplicate bitmap instead of leaking it.
+    if (myEpoch !== this.epoch || this.map.has(key)) {
+      bmp.close();
       return;
     }
     const bytes = bmp.width * bmp.height * 4 + (data.byteLength || 0);
@@ -74,6 +83,7 @@ export class TileCache {
   }
 
   clear() {
+    this.epoch++;
     for (const e of this.map.values()) e.bmp.close();
     this.map.clear();
     this.bytes = 0;

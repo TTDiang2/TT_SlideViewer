@@ -2,10 +2,13 @@ import { invoke } from "@tauri-apps/api/core";
 
 export interface SlideMeta {
   id: string;
+  key: string;
   name: string;
   case_no: string;
   site: string;
   tooth: string;
+  vendor: string;
+  objective_power: number;
   levels: number;
   tiles: number;
   mpp: number;
@@ -20,6 +23,7 @@ export interface LevelInfo {
   width: number;
   height: number;
   mpp: number;
+  downsample: number;
 }
 
 export interface SlideInfo {
@@ -28,20 +32,22 @@ export interface SlideInfo {
   case_no: string;
   site: string;
   tooth: string;
+  key: string;
+  vendor: string;
   mpp: number;
+  mpp_y: number;
+  objective_power: number;
   width: number;
   height: number;
   bbox: [number, number, number, number];
   levels: LevelInfo[];
   size_mb: number;
-  /**
-   * Tile size and index grid of this scan, read from Slidedat.ini. Absent when
-   * the backend does not report them; callers fall back to the defaults.
-   */
-  tile_w?: number;
-  tile_h?: number;
-  grid_w?: number;
-  grid_h?: number;
+  tile_w: number;
+  tile_h: number;
+  grid_w: number;
+  grid_h: number;
+  associated_images: string[];
+  properties: Record<string, string>;
 }
 
 export interface TileBytes {
@@ -50,7 +56,7 @@ export interface TileBytes {
   data: Uint8Array;
 }
 
-/** A folder under the data root that looks like a slide but could not be opened. */
+/** A file under the data root that looks like a slide but could not be opened. */
 export interface SkippedSlide {
   name: string;
   reason: string;
@@ -71,15 +77,21 @@ export interface Recovered {
 
 export const listSlides = (root: string) => invoke<ListSlidesResult>("list_slides", { root });
 
+export const openSlideFile = (path: string) => invoke<SlideMeta>("open_slide_file", { path });
+
 export const warmSlides = (ids: string[]) => invoke<void>("warm_slides", { ids });
 
 export const slideInfo = (id: string) => invoke<SlideInfo>("slide_info", { id });
 
 export const defaultRoot = () => invoke<string | null>("default_root");
 
-/** PNG bytes arrive as base64 — a JSON number array would stall the IPC. */
+/** PNG/JPEG bytes arrive as base64 — a JSON number array would stall the IPC. */
 export const saveExport = (path: string, bytesB64: string) =>
   invoke<string>("save_export", { path, bytesB64 });
+
+/** CSV/GeoJSON/JSON text export. */
+export const saveTextExport = (path: string, content: string) =>
+  invoke<string>("save_text_export", { path, content });
 
 /* ------------------------------------------------------------- user data */
 
@@ -105,67 +117,9 @@ export const loadSettings = () => invoke<Recovered & { settings: Partial<Setting
 
 export const saveSettings = (settings: Settings) => invoke<void>("save_settings", { settings });
 
-/* ---------------------------------------------------------------- seams */
-
-/** Keyed in layer-0 tiles; every pyramid level derives its share from this. */
-export interface SeamTableDto {
-  rows0: Record<string, number>;
-  cols0: Record<string, number>;
-  /** keys the user added by hand */
-  manual_rows0?: number[];
-  manual_cols0?: number[];
-  tested: number;
-  hits: number;
-  u_row: number;
-  u_col: number;
-  level: number;
-  /** camera tiles per photo (CameraImageDivisionsPerSide); 0 = unknown */
-  divisions?: number;
-  /**
-   * The user cleared the correction for this slide: an explicit "do not
-   * correct", which also stops the automatic analysis from running again.
-   */
-  cleared?: boolean;
-  /** table layout version; 3 = every photo edge has a value */
-  v?: number;
-}
-
-export interface SeamProbeDto {
-  axis: "row" | "col";
-  index0: number;
-  level: number;
-  u: number;
-  corr: number;
-  votes: number;
-  tested: number;
-  ratio_before: number;
-  ratio_after: number;
-  verdict: "ok" | "weak" | "bad" | "none" | string;
-}
-
-export interface SeamConfigDto {
-  mode: string;
-  /** slide id -> table */
-  tables: Record<string, SeamTableDto>;
-  /** config layout version; < 2 predates automatic seam correction */
-  cfg_v?: number;
-}
-
-export const seamConfig = () => invoke<Recovered & { config: SeamConfigDto }>("seam_config");
-
-export const saveSeamConfig = (config: SeamConfigDto) => invoke<void>("seam_save_config", { config });
-
-/** Measure a single seam the user pointed at. */
-export const seamMeasure = (id: string, level: number, axis: "row" | "col", index: number, fallback: number) =>
-  invoke<SeamProbeDto>("seam_measure", { id, level, axis, index, fallback });
-
-/** Measure one level; blocks a few seconds on the Rust side. */
-export const seamDetect = (id: string, level: number) =>
-  invoke<SeamTableDto>("seam_detect", { id, level });
-
 /* ---------------------------------------------------- last viewed position */
 
-/** `views.json`: slide id -> last viewed position. A cache; losing it is harmless. */
+/** `views.json`: slide key -> last viewed position. A cache; losing it is harmless. */
 export const loadViews = () => invoke<Recovered & { json: string }>("load_views");
 
 export const saveViews = (json: string) => invoke<void>("save_views", { json });
@@ -197,13 +151,76 @@ export async function getTiles(
   return out;
 }
 
-/** [u32 width][u32 height][RGBA...] */
-export async function slideThumb(id: string, kind: "minimap" | "preview" | "list") {
-  const buf = await invoke<ArrayBuffer>("slide_thumb", { id, kind });
+/** Decode `[u32 width][u32 height][RGBA...]`; returns null for an empty frame. */
+function decodeRgba(buf: ArrayBuffer) {
   if (buf.byteLength < 8) return null;
   const dv = new DataView(buf);
   const w = dv.getUint32(0, true);
   const h = dv.getUint32(4, true);
-  const px = new Uint8ClampedArray(buf, 8);
+  if (!w || !h || buf.byteLength < 8 + w * h * 4) return null;
+  const px = new Uint8ClampedArray(buf, 8, w * h * 4);
   return { w, h, px };
 }
+
+/** [u32 width][u32 height][RGBA...] */
+export async function slideThumb(id: string, kind: "minimap" | "preview" | "list") {
+  return decodeRgba(await invoke<ArrayBuffer>("slide_thumb", { id, kind }));
+}
+
+/** [u32 width][u32 height][RGBA...] */
+export async function slideAssociatedImage(id: string, name: string) {
+  return decodeRgba(await invoke<ArrayBuffer>("slide_associated_image", { id, name }));
+}
+
+/** [u32 width][u32 height][RGBA...] at a level-region. */
+export async function readRegion(
+  id: string,
+  level: number,
+  x0: number,
+  y0: number,
+  width: number,
+  height: number,
+) {
+  return decodeRgba(await invoke<ArrayBuffer>("read_region", { id, level, x0, y0, width, height }));
+}
+
+/* ------------------------------------------------------- cell detection */
+
+export interface CellDetectParams {
+  /** "he" = H&E nuclei; "hdab" = IHC H-DAB (positive / negative) */
+  stain: "he" | "hdab";
+  /** ROI outline in layer-0 pixels */
+  polygon: [number, number][];
+  /** 0..1 */
+  sensitivity: number;
+  min_diameter_um: number;
+  max_diameter_um: number;
+  /** 0..1 */
+  split_strength: number;
+  /** IHC only, 0..1 */
+  dab_threshold?: number;
+}
+
+export interface DetectedCell {
+  x: number;
+  y: number;
+  radius: number;
+  /** 细胞核 (H&E) | 阳性 | 阴性 */
+  category: string;
+  score: number;
+}
+
+export interface CellDetectResult {
+  cells: DetectedCell[];
+  total: number;
+  positive: number;
+  negative: number;
+  positive_rate: number;
+  area_um2: number;
+  density_per_mm2: number;
+  level_used: number;
+  elapsed_ms: number;
+}
+
+export const detectCells = (id: string, params: CellDetectParams) =>
+  invoke<CellDetectResult>("detect_cells", { id, params });

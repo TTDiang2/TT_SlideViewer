@@ -9,6 +9,8 @@ import {
   type SlideMeta,
   type SkippedSlide,
 } from "@/lib/ipc";
+import { SaveQueue } from "@/lib/saveQueue";
+import { migrateKey as migrateKeyInMap } from "@/lib/slideKey";
 import type { Annotation } from "@/lib/types";
 
 /** Milliseconds to wait after the last edit before the annotation store is written. */
@@ -20,11 +22,15 @@ export function useSlides(root: string) {
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const requestId = useRef(0);
 
   const reload = useCallback(async () => {
+    const my = ++requestId.current;
     if (!root) {
       setSlides([]);
       setSkipped([]);
+      setLoading(false);
+      setError(null);
       setLoaded(true);
       return;
     }
@@ -32,60 +38,76 @@ export function useSlides(root: string) {
     setError(null);
     try {
       const r = await listSlides(root);
+      if (my !== requestId.current) return;
       setSlides(r.slides);
       setSkipped(r.skipped ?? []);
       // Warming only pre-parses indexes; if it fails the slide is parsed on demand.
       void warmSlides(r.slides.map((x) => x.id)).catch(() => undefined);
     } catch (e) {
+      if (my !== requestId.current) return;
       setError(String(e));
       setSlides([]);
       setSkipped([]);
     } finally {
-      setLoading(false);
-      setLoaded(true);
+      if (my === requestId.current) {
+        setLoading(false);
+        setLoaded(true);
+      }
     }
   }, [root]);
 
   useEffect(() => {
     void reload();
+    return () => {
+      // Ignore responses from a previous root / unmount.
+      requestId.current++;
+    };
   }, [reload]);
 
   return { slides, skipped, loading, loaded, error, reload };
 }
 
+interface InfoState {
+  id: string | null;
+  info: SlideInfo | null;
+  loading: boolean;
+  error: string | null;
+}
+
 export function useSlideInfo(id: string | null) {
-  const [info, setInfo] = useState<SlideInfo | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [state, setState] = useState<InfoState>({ id: null, info: null, loading: false, error: null });
+  const requestId = useRef(0);
 
   useEffect(() => {
+    const my = ++requestId.current;
     if (!id) {
-      setInfo(null);
-      setError(null);
+      setState({ id: null, info: null, loading: false, error: null });
       return;
     }
-    let alive = true;
-    setLoading(true);
+    // Never expose the previous slide's info while the new one is loading.
+    setState({ id, info: null, loading: true, error: null });
     slideInfo(id)
       .then((i) => {
-        if (!alive) return;
-        setInfo(i);
-        setError(null);
+        if (my !== requestId.current) return;
+        setState({ id, info: i, loading: false, error: null });
       })
       // A slide that fails to open must say so; pretending it does not exist
       // sends the user looking for a problem with their data folder.
       .catch((e) => {
-        if (!alive) return;
-        setInfo(null);
-        setError(String(e));
-      })
-      .finally(() => alive && setLoading(false));
+        if (my !== requestId.current) return;
+        setState({ id, info: null, loading: false, error: String(e) });
+      });
     return () => {
-      alive = false;
+      if (my === requestId.current) requestId.current++;
     };
   }, [id]);
 
-  return { info, loading, error };
+  const current = state.id === id ? state : null;
+  return {
+    info: current?.info ?? null,
+    loading: id ? (current ? current.loading : true) : false,
+    error: current?.error ?? null,
+  };
 }
 
 interface HistEntry {
@@ -94,11 +116,28 @@ interface HistEntry {
   after: Annotation[];
 }
 
+function mergeAnnotations(current: Annotation[] | undefined, legacy: Annotation[]): Annotation[] {
+  if (!current || !current.length) return legacy.slice();
+  if (!Array.isArray(legacy) || !legacy.length) return current.slice();
+  const seen = new Set(current.map((a) => a.id));
+  const out = current.slice();
+  for (const a of legacy) {
+    if (!a || seen.has(a.id)) continue;
+    seen.add(a.id);
+    out.push(a);
+  }
+  return out;
+}
+
+export type AnnotationKey = string | null | undefined;
+
 export interface AnnotationStore {
-  /** Annotations of the current slide. */
+  /** Annotations of the current (primary) slide. */
   list: Annotation[];
   loaded: boolean;
   add: (a: Omit<Annotation, "id">) => Annotation | undefined;
+  /** Append a batch (for example an imported GeoJSON) as ONE undo entry. */
+  addMany: (items: Omit<Annotation, "id">[]) => void;
   patch: (id: string, p: Partial<Annotation>) => void;
   remove: (id: string) => void;
   removeLast: () => void;
@@ -108,33 +147,60 @@ export interface AnnotationStore {
   redo: () => boolean;
   canUndo: boolean;
   canRedo: boolean;
+  /** Move data stored under legacy path-based keys onto the stable slide key. */
+  migrateKey: (slideKey: string, legacyIds: string[]) => boolean;
+
+  /* Keyed API: operate on any slide key (primary or the dual-pane right side). */
+  getList: (key: AnnotationKey) => Annotation[];
+  addFor: (key: AnnotationKey, a: Omit<Annotation, "id">) => Annotation | undefined;
+  addManyFor: (key: AnnotationKey, items: Omit<Annotation, "id">[]) => void;
+  patchFor: (key: AnnotationKey, id: string, p: Partial<Annotation>) => void;
+  removeFor: (key: AnnotationKey, id: string) => void;
+  removeLastFor: (key: AnnotationKey) => void;
+  clearFor: (key: AnnotationKey) => void;
+  undoFor: (key: AnnotationKey) => boolean;
+  redoFor: (key: AnnotationKey) => boolean;
+  canUndoFor: (key: AnnotationKey) => boolean;
+  canRedoFor: (key: AnnotationKey) => boolean;
 }
 
 /**
- * Every slide's annotations live in one JSON file in the app data dir.
+ * Every slide's annotations live in one JSON file in the app data dir, keyed by
+ * the stable `slide.key` (not the file path).
  *
- * All store changes go through `apply`, which keeps an undo entry, so Ctrl+Z
- * can restore the previous state. Writes are debounced and every failure is
- * reported through `onError`; a failed write is retried with the next one.
+ * All store changes go through `apply`, which keeps a per-slide undo entry, so
+ * Ctrl+Z only affects the slide currently open. Writes are debounced and
+ * serialized; a failed write stays pending and is retried.
  */
 export function useAnnotations(
-  slideId: string | null,
+  slideKey: string | null,
   hooks: { onError: (message: string) => void; onEdit: () => void },
+  _secondaryKey?: string | null,
 ): AnnotationStore {
   const [all, setAll] = useState<Record<string, Annotation[]>>({});
   const store = useRef<Record<string, Annotation[]>>({});
   const [loaded, setLoaded] = useState(false);
-  const [canUndo, setCanUndo] = useState(false);
-  const [canRedo, setCanRedo] = useState(false);
-  const past = useRef<HistEntry[]>([]);
-  const future = useRef<HistEntry[]>([]);
-  const timer = useRef<number | null>(null);
-  /** The store as last changed, i.e. what still has to reach disk. */
-  const unsaved = useRef<Record<string, Annotation[]> | null>(null);
+  const loadedRef = useRef(false);
+  const past = useRef<Record<string, HistEntry[]>>({});
+  const future = useRef<Record<string, HistEntry[]>>({});
   const onError = useRef(hooks.onError);
   onError.current = hooks.onError;
   const onEdit = useRef(hooks.onEdit);
   onEdit.current = hooks.onEdit;
+
+  const queueRef = useRef<SaveQueue<Record<string, Annotation[]>> | null>(null);
+  if (!queueRef.current) {
+    queueRef.current = new SaveQueue<Record<string, Annotation[]>>(
+      async (snap) => {
+        await saveAnnotations(JSON.stringify(snap));
+      },
+      {
+        debounceMs: SAVE_DELAY,
+        onError: (e) => onError.current(`标注保存失败：${String(e)}`),
+      },
+    );
+  }
+  const queue = queueRef.current;
 
   useEffect(() => {
     let alive = true;
@@ -149,6 +215,7 @@ export function useAnnotations(
           /* the backend already quarantined an unreadable file */
         }
         store.current = parsed;
+        loadedRef.current = true;
         setAll(parsed);
         if (r.recovered_from) {
           onError.current(`标注文件损坏，已另存为：${r.recovered_from}。本次从空标注开始，旧文件没有被覆盖。`);
@@ -162,26 +229,15 @@ export function useAnnotations(
   }, []);
 
   const flush = useCallback(() => {
-    if (timer.current) {
-      window.clearTimeout(timer.current);
-      timer.current = null;
-    }
-    const snap = unsaved.current;
-    if (!snap) return;
-    unsaved.current = null;
-    void saveAnnotations(JSON.stringify(snap)).catch((e) => {
-      // Keep it pending: the next edit (or the next flush) tries again.
-      if (!unsaved.current) unsaved.current = snap;
-      onError.current(`标注保存失败：${String(e)}`);
-    });
-  }, []);
+    return queue.flush();
+  }, [queue]);
 
   useEffect(() => {
-    const onLeave = () => flush();
+    const onLeave = () => void flush();
     window.addEventListener("beforeunload", onLeave);
     return () => {
       window.removeEventListener("beforeunload", onLeave);
-      flush();
+      void flush();
     };
   }, [flush]);
 
@@ -189,72 +245,179 @@ export function useAnnotations(
     (next: Record<string, Annotation[]>) => {
       store.current = next;
       setAll(next);
-      unsaved.current = next;
-      if (timer.current) window.clearTimeout(timer.current);
-      timer.current = window.setTimeout(flush, SAVE_DELAY);
+      queue.schedule(next);
     },
-    [flush],
+    [queue],
   );
 
-  const syncFlags = useCallback(() => {
-    setCanUndo(past.current.length > 0);
-    setCanRedo(future.current.length > 0);
-  }, []);
+  const migrateKey = useCallback(
+    (key: string, legacyIds: string[]): boolean => {
+      if (!key || !loadedRef.current) return false;
+      const next = { ...store.current };
+      const res = migrateKeyInMap(next, key, legacyIds, mergeAnnotations);
+      if (!res.changed) return false;
+      install(next);
+      return true;
+    },
+    [install],
+  );
 
-  const apply = useCallback(
-    (fn: (cur: Annotation[]) => Annotation[]) => {
-      if (!slideId) return undefined;
+  const applyFor = useCallback(
+    (key: AnnotationKey, fn: (cur: Annotation[]) => Annotation[]): Annotation[] | undefined => {
+      if (!key) return undefined;
       const cur = store.current;
-      const before = cur[slideId] ?? [];
+      const before = cur[key] ?? [];
       const after = fn(before);
-      install({ ...cur, [slideId]: after });
-      past.current = [...past.current.slice(-99), { slide: slideId, before, after }];
-      future.current = [];
-      syncFlags();
+      if (after === before) return after;
+      install({ ...cur, [key]: after });
+      const stack = past.current[key] ?? [];
+      past.current[key] = [...stack.slice(-99), { slide: key, before, after }];
+      future.current[key] = [];
       onEdit.current();
       return after;
     },
-    [install, slideId, syncFlags],
+    [install],
   );
 
-  const add = useCallback(
-    (a: Omit<Annotation, "id">): Annotation | undefined => {
-      if (!slideId) return undefined;
+  const addFor = useCallback(
+    (key: AnnotationKey, a: Omit<Annotation, "id">): Annotation | undefined => {
+      if (!key) return undefined;
       const item: Annotation = { ...a, id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}` };
-      apply((cur) => [...cur, item]);
+      applyFor(key, (cur) => [...cur, item]);
       return item;
     },
-    [apply, slideId],
+    [applyFor],
   );
 
-  const patch = useCallback(
-    (id: string, p: Partial<Annotation>) => {
-      apply((cur) => cur.map((a) => (a.id === id ? { ...a, ...p } : a)));
+  const addManyFor = useCallback(
+    (key: AnnotationKey, items: Omit<Annotation, "id">[]) => {
+      if (!key || !items.length) return;
+      const seed = Date.now();
+      const added: Annotation[] = items.map((a, i) => ({
+        ...a,
+        id: `${seed}-${i}-${Math.random().toString(36).slice(2, 7)}`,
+      }));
+      applyFor(key, (cur) => [...cur, ...added]);
     },
-    [apply],
+    [applyFor],
   );
 
-  const remove = useCallback((id: string) => apply((cur) => cur.filter((a) => a.id !== id)), [apply]);
-  const removeLast = useCallback(() => apply((cur) => cur.slice(0, -1)), [apply]);
-  const clear = useCallback(() => apply(() => []), [apply]);
+  const patchFor = useCallback(
+    (key: AnnotationKey, id: string, p: Partial<Annotation>) => {
+      if (!key) return;
+      const cur = store.current[key] ?? [];
+      if (!cur.some((a) => a.id === id)) return;
+      applyFor(key, (arr) => arr.map((a) => (a.id === id ? { ...a, ...p } : a)));
+    },
+    [applyFor],
+  );
 
-  const undo = useCallback((): boolean => {
-    const entry = past.current.pop();
-    if (!entry) return false;
-    future.current = [...future.current, entry];
-    install({ ...store.current, [entry.slide]: entry.before });
-    syncFlags();
-    return true;
-  }, [install, syncFlags]);
+  const removeFor = useCallback(
+    (key: AnnotationKey, id: string) => {
+      if (!key) return;
+      const cur = store.current[key] ?? [];
+      // Deleting something that is not there must not add an undo entry or write.
+      if (!cur.some((a) => a.id === id)) return;
+      applyFor(key, (arr) => arr.filter((a) => a.id !== id));
+    },
+    [applyFor],
+  );
 
-  const redo = useCallback((): boolean => {
-    const entry = future.current.pop();
-    if (!entry) return false;
-    past.current = [...past.current, entry];
-    install({ ...store.current, [entry.slide]: entry.after });
-    syncFlags();
-    return true;
-  }, [install, syncFlags]);
+  const removeLastFor = useCallback(
+    (key: AnnotationKey) => {
+      if (!key) return;
+      const cur = store.current[key] ?? [];
+      if (!cur.length) return;
+      applyFor(key, (arr) => arr.slice(0, -1));
+    },
+    [applyFor],
+  );
 
-  return { list: slideId ? all[slideId] ?? [] : [], loaded, add, patch, remove, removeLast, clear, undo, redo, canUndo, canRedo };
+  const clearFor = useCallback(
+    (key: AnnotationKey) => {
+      if (!key) return;
+      const cur = store.current[key] ?? [];
+      if (!cur.length) return;
+      applyFor(key, () => []);
+    },
+    [applyFor],
+  );
+
+  const undoFor = useCallback(
+    (key: AnnotationKey): boolean => {
+      if (!key) return false;
+      const stack = past.current[key] ?? [];
+      const entry = stack.pop();
+      if (!entry) return false;
+      past.current[key] = stack;
+      future.current[key] = [...(future.current[key] ?? []), entry];
+      install({ ...store.current, [key]: entry.before });
+      return true;
+    },
+    [install],
+  );
+
+  const redoFor = useCallback(
+    (key: AnnotationKey): boolean => {
+      if (!key) return false;
+      const stack = future.current[key] ?? [];
+      const entry = stack.pop();
+      if (!entry) return false;
+      future.current[key] = stack;
+      const p = past.current[key] ?? [];
+      past.current[key] = [...p, entry];
+      install({ ...store.current, [key]: entry.after });
+      return true;
+    },
+    [install],
+  );
+
+  const getList = useCallback((key: AnnotationKey) => (key ? all[key] ?? [] : []), [all]);
+  const canUndoFor = useCallback((key: AnnotationKey) => !!key && (past.current[key]?.length ?? 0) > 0, []);
+  const canRedoFor = useCallback((key: AnnotationKey) => !!key && (future.current[key]?.length ?? 0) > 0, []);
+
+  const add = useCallback((a: Omit<Annotation, "id">) => addFor(slideKey, a), [addFor, slideKey]);
+  const addMany = useCallback(
+    (items: Omit<Annotation, "id">[]) => addManyFor(slideKey, items),
+    [addManyFor, slideKey],
+  );
+  const patch = useCallback(
+    (id: string, p: Partial<Annotation>) => patchFor(slideKey, id, p),
+    [patchFor, slideKey],
+  );
+  const remove = useCallback((id: string) => removeFor(slideKey, id), [removeFor, slideKey]);
+  const removeLast = useCallback(() => removeLastFor(slideKey), [removeLastFor, slideKey]);
+  const clear = useCallback(() => clearFor(slideKey), [clearFor, slideKey]);
+  const undo = useCallback(() => undoFor(slideKey), [undoFor, slideKey]);
+  const redo = useCallback(() => redoFor(slideKey), [redoFor, slideKey]);
+
+  const canUndo = !!slideKey && (past.current[slideKey]?.length ?? 0) > 0;
+  const canRedo = !!slideKey && (future.current[slideKey]?.length ?? 0) > 0;
+
+  return {
+    list: slideKey ? all[slideKey] ?? [] : [],
+    loaded,
+    add,
+    addMany,
+    patch,
+    remove,
+    removeLast,
+    clear,
+    undo,
+    redo,
+    canUndo,
+    canRedo,
+    migrateKey,
+    getList,
+    addFor,
+    addManyFor,
+    patchFor,
+    removeFor,
+    removeLastFor,
+    clearFor,
+    undoFor,
+    redoFor,
+    canUndoFor,
+    canRedoFor,
+  };
 }

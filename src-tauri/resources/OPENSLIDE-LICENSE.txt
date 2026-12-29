@@ -1,0 +1,13 @@
+OpenSlide 4.0.1 (libopenslide-1.dll)
+
+Copyright (c) 2007-2024 Carnegie Mellon University and OpenSlide contributors.
+Licensed under the GNU Lesser General Public License, version 2.1 (LGPL-2.1).
+
+Source code and full license text:
+https://openslide.org/
+https://github.com/openslide/openslide
+https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
+
+TT SlideViewer dynamically loads libopenslide-1.dll at runtime in compliance
+with LGPL-2.1. Users may replace libopenslide-1.dll with any ABI-compatible
+build of OpenSlide 4.x.

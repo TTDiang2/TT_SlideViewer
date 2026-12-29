@@ -11,17 +11,52 @@
 //!   It is moved aside (`<name>.corrupt-<timestamp>`) and reported, so the
 //!   next write starts from defaults instead of silently destroying it.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-#[cfg(windows)]
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+/// Unique suffix for temporary files and quarantine names.
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+static QUARANTINE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Per-path in-process lock registry, so two threads saving the same store
+/// never race each other's temporary file or rename.
+static PATH_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn path_lock(path: &Path) -> Arc<Mutex<()>> {
+    // Canonicalise the parent directory (which already exists) rather than
+    // the file itself so the lock key is identical before and after creation.
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let normalized = match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(name)) => {
+            let p = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            p.join(name)
+        }
+        _ => abs,
+    };
+    let key = PathBuf::from(crate::slide::strip_extended_prefix(
+        &normalized.to_string_lossy(),
+    ));
+    let registry = PATH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
 
 /// What a store read found.
 #[derive(Debug)]
@@ -37,6 +72,8 @@ pub struct Loaded<T> {
 /// there but unreadable is quarantined, and the default is returned with
 /// `recovered_from` pointing at the quarantined copy.
 pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> io::Result<Loaded<T>> {
+    let lock = path_lock(path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -53,6 +90,26 @@ pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> io::Result<Loade
             recovered_from: None,
         }),
         Err(_) => {
+            // A writer may be midway through a replace; give it a moment and
+            // re-read once before treating the file as corrupt.
+            thread::sleep(Duration::from_millis(25));
+            match fs::read_to_string(path) {
+                Ok(again) => {
+                    if let Ok(value) = serde_json::from_str::<T>(&again) {
+                        return Ok(Loaded {
+                            value,
+                            recovered_from: None,
+                        });
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Ok(Loaded {
+                        value: T::default(),
+                        recovered_from: None,
+                    });
+                }
+                Err(_) => {}
+            }
             let aside = quarantine_path(path, SystemTime::now());
             rename_patiently(path, &aside)?;
             Ok(Loaded {
@@ -69,7 +126,17 @@ pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> io::Result<Loade
 /// target always exists in one piece: it is only ever swapped by the final
 /// rename.
 pub fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> io::Result<()> {
-    let tmp = sibling(path, ".tmp");
+    let lock = path_lock(path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp = path
+        .parent()
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
     let bak = sibling(path, ".bak");
 
     match write_synced(&tmp, bytes).and_then(|()| {
@@ -144,19 +211,19 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-/// `<name>.corrupt-<yyyymmdd-hhmmss>`, next to the original.
+/// `<name>.corrupt-<yyyymmdd-hhmmss>-<mmm>-<counter>`, next to the original.
 fn quarantine_path(path: &Path, now: SystemTime) -> PathBuf {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "store.json".to_string());
-    let secs = now
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let dur = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
     let (year, month, day, hour, minute, second) = utc_calendar(secs);
+    let n = QUARANTINE_COUNTER.fetch_add(1, Ordering::Relaxed);
     path.with_file_name(format!(
-        "{name}.corrupt-{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}"
+        "{name}.corrupt-{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}-{millis:03}-{n}"
     ))
 }
 
@@ -346,5 +413,66 @@ mod tests {
         assert!(parse_json("[]").is_ok());
         assert!(parse_json("{").is_err());
         assert!(parse_json("").is_err());
+    }
+
+    #[test]
+    fn concurrent_saves_to_the_same_file_do_not_collide() {
+        use std::sync::Arc;
+
+        let dir = TempDir::new();
+        let path = Arc::new(dir.path("annotations.json"));
+        let mut handles = Vec::new();
+        for t in 0..8u32 {
+            let path = Arc::clone(&path);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..20u32 {
+                    let sample = Sample {
+                        name: format!("t{t}-i{i}"),
+                        count: t * 100 + i,
+                    };
+                    write_json(&path, &sample).expect("concurrent write");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread");
+        }
+        let loaded = read_json::<Sample>(&path).expect("read after concurrent writes");
+        assert_eq!(loaded.recovered_from, None);
+        assert!(loaded.value.name.starts_with('t'), "value: {:?}", loaded.value);
+        // No temporary files left behind.
+        let leftovers: Vec<String> = fs::read_dir(&dir.0)
+            .expect("read dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn two_corruptions_in_the_same_second_get_distinct_quarantine_names() {
+        let dir = TempDir::new();
+        let path = dir.path("store.json");
+
+        fs::write(&path, "{not json").expect("write corrupt 1");
+        let first = read_json::<Sample>(&path)
+            .expect("read 1")
+            .recovered_from
+            .expect("quarantined 1");
+        fs::write(&path, "{still not json").expect("write corrupt 2");
+        let second = read_json::<Sample>(&path)
+            .expect("read 2")
+            .recovered_from
+            .expect("quarantined 2");
+
+        assert_ne!(first, second, "quarantine names must not collide");
+        assert!(first.exists() && second.exists());
+        assert_eq!(fs::read_to_string(&first).expect("first bytes"), "{not json");
+        assert_eq!(fs::read_to_string(&second).expect("second bytes"), "{still not json");
+
+        // The path helper itself is also unique for an identical timestamp.
+        let now = UNIX_EPOCH + std::time::Duration::from_millis(1_709_251_199_123);
+        assert_ne!(quarantine_path(&path, now), quarantine_path(&path, now));
     }
 }
