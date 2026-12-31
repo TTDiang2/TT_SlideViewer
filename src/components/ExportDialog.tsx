@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/Button";
 import { Checkbox } from "@/components/ui/Form";
 import type { SlideInfo } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { useI18n } from "@/lib/i18n";
 
 export interface ExportOptions {
   scope: "view" | "marquee";
@@ -43,10 +44,9 @@ export interface ExportDialogProps {
 
 /** Backend refuses exports larger than this many pixels. */
 const MAX_EXPORT_PIXELS = 25_000_000;
-const OVER_CAP_MESSAGE = "超出单次导出上限（2500 万像素），请选择更低倍率或缩小框选范围";
 
-function formatMagnification(objectivePower: number, downsample: number): string {
-  if (!(objectivePower > 0)) return "未知倍率";
+function formatMagnification(objectivePower: number, downsample: number, unknown: string): string {
+  if (!(objectivePower > 0)) return unknown;
   const ds = downsample > 0 ? downsample : 1;
   const value = objectivePower / ds;
   const rounded = value >= 1 ? Number(value.toFixed(1)) : Number(value.toFixed(2));
@@ -123,6 +123,7 @@ export function ExportDialog({
   busy,
   onExport,
 }: ExportDialogProps) {
+  const { t, L } = useI18n();
   const [scope, setScope] = useState<"view" | "marquee">("view");
   const [targetLevel, setTargetLevel] = useState<number>(0);
   const [format, setFormat] = useState<"png" | "jpeg">("png");
@@ -198,17 +199,17 @@ export function ExportDialog({
     <MorphingDialog
       open={open}
       onClose={onClose}
-      title="导出图像"
-      subtitle={`当前 L${currentLevel} · 缩放 ${formatScale(currentScale)}`}
+      title={t("export.title")}
+      subtitle={t("export.subtitle", { level: currentLevel, scale: formatScale(currentScale) })}
       icon={<Download size={16} strokeWidth={1.5} />}
       widthClass="max-w-[560px]"
       bodyClassName="px-5 py-4"
       footer={
         <div className="flex w-full items-center gap-2">
           <div className="mr-auto flex min-w-0 items-center gap-1.5 text-[10.5px] text-tertiary">
-            {format === "jpeg" && <span className="truncate">剪贴板仅支持 PNG</span>}
+            {format === "jpeg" && <span className="truncate">{t("export.busyHint")}</span>}
             {overCap && (
-              <span className="truncate text-red-600 dark:text-red-400">超出像素上限</span>
+              <span className="truncate text-red-600 dark:text-red-400">{t("export.overPixels")}</span>
             )}
           </div>
           <Button
@@ -218,9 +219,9 @@ export function ExportDialog({
             isLoading={busy && pendingAction === "clipboard"}
             leftIcon={<ClipboardCopy size={13} strokeWidth={1.5} />}
             onClick={() => emit("clipboard")}
-            title={format !== "png" ? "剪贴板仅支持 PNG 格式" : "复制 PNG 到剪贴板"}
+            title={format !== "png" ? t("export.clipboardPngOnly") : t("export.clipboardTitle")}
           >
-            复制到剪贴板
+            {t("export.clipboard")}
           </Button>
           <Button
             variant="primary"
@@ -230,16 +231,16 @@ export function ExportDialog({
             leftIcon={<Save size={13} strokeWidth={1.5} />}
             onClick={() => emit("save")}
           >
-            保存为文件...
+            {t("export.save")}
           </Button>
         </div>
       }
     >
       {!info ? (
-        <div className="py-10 text-center text-xs text-tertiary">未选择切片，无法导出</div>
+        <div className="py-10 text-center text-xs text-tertiary">{t("export.notSelected")}</div>
       ) : (
         <div className="space-y-4">
-          <Section title="导出范围">
+          <Section title={t("export.scope")}>
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
@@ -254,10 +255,10 @@ export function ExportDialog({
                   )}
                 >
                   <Scan size={13} strokeWidth={1.5} />
-                  当前视野
+                  {t("export.scope.view")}
                 </span>
                 <span className="mt-0.5 text-[10.5px] leading-snug text-tertiary">
-                  导出屏幕上当前可见的区域
+                  {t("export.scope.viewDesc")}
                 </span>
               </button>
               <button
@@ -274,24 +275,24 @@ export function ExportDialog({
                   )}
                 >
                   <Box size={13} strokeWidth={1.5} />
-                  框选区域
+                  {t("export.scope.marquee")}
                 </span>
                 <span className="mt-0.5 text-[10.5px] leading-snug text-tertiary">
-                  {hasMarquee ? "导出已框选的 ROI 区域" : "当前没有框选区域"}
+                  {hasMarquee ? t("export.scope.marqueeOn") : t("export.scope.marqueeOff")}
                 </span>
               </button>
             </div>
             <p className="mt-1.5 text-[10.5px] leading-relaxed text-tertiary">
-              提示：按{" "}
+              {L("提示：按 ", "Tip: press ")}
               <kbd className="rounded border border-border bg-background px-1 py-0.5 font-mono text-[10px] text-secondary">
-                Shift+拖拽
+                Shift+{L("拖拽", "drag")}
               </kbd>{" "}
-              或点击工具栏「框选导出」可进入框选模式
-              {hasMarquee ? "。" : "；完成框选后返回本窗口即可选择框选区域。"}
+              {t("export.scopeHint")}
+              {hasMarquee ? t("export.tipAfterOn") : t("export.tipAfterOff")}
             </p>
           </Section>
 
-          <Section title="输出倍率" hint={`当前视图 L${currentLevel}`}>
+          <Section title={t("export.level")} hint={t("export.currentView", { level: currentLevel })}>
             <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
               {levels.map((lv) => {
                 const ds = lv.downsample > 0 ? lv.downsample : 1;
@@ -300,7 +301,7 @@ export function ExportDialog({
                 const lvOver = lvPixels > MAX_EXPORT_PIXELS;
                 const selected = activeLevel?.level === lv.level;
                 const original = lv.level === 0 || ds <= 1.0001;
-                const mag = formatMagnification(info.objective_power, ds);
+                const mag = formatMagnification(info.objective_power, ds, t("export.unknownMag"));
                 return (
                   <button
                     key={lv.level}
@@ -330,16 +331,19 @@ export function ExportDialog({
                             selected ? "text-primary" : "text-foreground",
                           )}
                         >
-                          {`L${lv.level} · ${mag}${original ? " (原始分辨率)" : ""}`}
+                          {`L${lv.level} · ${mag}${original ? ` (${t("export.original")})` : ""}`}
                         </span>
                         {lv.level === currentLevel && (
                           <span className="rounded bg-surface-hover px-1.5 py-0.5 text-[9.5px] text-secondary">
-                            当前
+                            {t("export.current")}
                           </span>
                         )}
                       </span>
                       <span className="mt-0.5 block text-[10.5px] tabnum text-tertiary">
-                        下采样 ×{formatDownsample(ds)} · {formatMpp(lv.mpp)} µm/px
+                        {t("export.downsample", {
+                          ds: formatDownsample(ds),
+                          mpp: formatMpp(lv.mpp),
+                        })}
                       </span>
                     </span>
                     <span className="shrink-0 text-right">
@@ -359,7 +363,7 @@ export function ExportDialog({
                       </span>
                       {lvOver && (
                         <span className="mt-0.5 block text-[10px] text-red-600 dark:text-red-400">
-                          超出上限
+                          {t("export.overLimit")}
                         </span>
                       )}
                     </span>
@@ -374,12 +378,16 @@ export function ExportDialog({
               )}
             >
               {size
-                ? `预计输出 ${size.w.toLocaleString("en-US")} × ${size.h.toLocaleString("en-US")} px（${pixels.toLocaleString("en-US")} 像素）`
-                : "无法计算输出像素尺寸"}
+                ? t("export.expectedSize", {
+                    w: size.w.toLocaleString("en-US"),
+                    h: size.h.toLocaleString("en-US"),
+                    pixels: pixels.toLocaleString("en-US"),
+                  })
+                : t("export.sizeUnknown")}
             </div>
           </Section>
 
-          <Section title="文件格式">
+          <Section title={t("export.format")}>
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
@@ -393,10 +401,10 @@ export function ExportDialog({
                     format === "png" ? "text-primary" : "text-foreground",
                   )}
                 >
-                  PNG (无损)
+                  {t("export.png")}
                 </span>
                 <span className="mt-0.5 text-[10.5px] leading-snug text-tertiary">
-                  无损压缩，可复制到剪贴板
+                  {t("export.pngDesc")}
                 </span>
               </button>
               <button
@@ -411,29 +419,27 @@ export function ExportDialog({
                     format === "jpeg" ? "text-primary" : "text-foreground",
                   )}
                 >
-                  JPEG (体积小)
+                  {t("export.jpeg")}
                 </span>
                 <span className="mt-0.5 text-[10.5px] leading-snug text-tertiary">
-                  体积更小，适合分享（仅保存）
+                  {t("export.jpegDesc")}
                 </span>
               </button>
             </div>
           </Section>
 
-          <Section title="叠加内容">
+          <Section title={t("export.overlays")}>
             <div className="space-y-2 rounded-xl border border-border bg-background px-3 py-2.5">
               <Checkbox
-                label="叠加标注与测量"
+                label={t("export.overlayAnnotations")}
                 checked={includeOverlays}
                 onChange={(e) => setIncludeOverlays(e.target.checked)}
               />
               <Checkbox
-                label="叠加比例尺"
+                label={t("export.overlayScaleBar")}
                 checked={scaleAvailable && includeScaleBar}
                 disabled={!scaleAvailable}
-                description={
-                  scaleAvailable ? undefined : "该切片缺少像素分辨率 (mpp)，无法绘制比例尺"
-                }
+                description={scaleAvailable ? undefined : t("export.overlayScaleBarOff")}
                 onChange={(e) => setIncludeScaleBar(e.target.checked)}
               />
             </div>
@@ -445,7 +451,7 @@ export function ExportDialog({
               className="flex items-start gap-2 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-[11px] leading-relaxed text-red-600 dark:text-red-400"
             >
               <TriangleAlert size={14} strokeWidth={1.6} className="mt-0.5 shrink-0" />
-              <span>{OVER_CAP_MESSAGE}</span>
+              <span>{t("export.overCap", { max: L("2500 万", "25M") })}</span>
             </div>
           )}
         </div>

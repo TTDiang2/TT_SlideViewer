@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/Button";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { slideAssociatedImage, type SlideInfo } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { useI18n } from "@/lib/i18n";
 
 export interface SlideMetaModalProps {
   open: boolean;
@@ -37,16 +38,17 @@ type AssocState =
 
 interface AssocDef {
   name: string;
-  title: string;
+  titleZh: string;
+  titleEn: string;
   subtitle: string;
   /** Optional images only render when the slide actually lists them. */
   optional?: boolean;
 }
 
 const ASSOC_DEFS: AssocDef[] = [
-  { name: "label", title: "标签", subtitle: "Label" },
-  { name: "macro", title: "全貌", subtitle: "Macro" },
-  { name: "thumbnail", title: "缩略图", subtitle: "Thumbnail", optional: true },
+  { name: "label", titleZh: "标签", titleEn: "Label", subtitle: "Label" },
+  { name: "macro", titleZh: "全貌", titleEn: "Macro", subtitle: "Macro" },
+  { name: "thumbnail", titleZh: "缩略图", titleEn: "Thumbnail", subtitle: "Thumbnail", optional: true },
 ];
 
 /** Match the backend's associated-image name case-insensitively. */
@@ -135,6 +137,7 @@ function AssociatedImageCard({
   state: AssocState | undefined;
   onRetry: () => void;
 }) {
+  const { t } = useI18n();
   const [rotation, setRotation] = useState(0);
   const [zoomed, setZoomed] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -190,16 +193,16 @@ function AssociatedImageCard({
           <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
-              title="旋转 90°"
+              title={t("slideMeta.rotateTitle")}
               onClick={() => setRotation((r) => (r + 1) % 4)}
               className="flex h-6 cursor-pointer items-center gap-1 rounded-md border border-border px-1.5 text-[10.5px] text-secondary transition-colors hover:border-border-hover hover:bg-surface-hover hover:text-foreground focus-ring"
             >
               <RotateCw size={11} strokeWidth={1.6} />
-              旋转
+              {t("slideMeta.rotate")}
             </button>
             <button
               type="button"
-              title={zoomed ? "还原大小" : "放大查看"}
+              title={zoomed ? t("slideMeta.restoreSize") : t("slideMeta.zoomView")}
               onClick={() => setZoomed((z) => !z)}
               className={cn(
                 "flex h-6 cursor-pointer items-center gap-1 rounded-md border px-1.5 text-[10.5px] transition-colors focus-ring",
@@ -209,7 +212,7 @@ function AssociatedImageCard({
               )}
             >
               <ZoomIn size={11} strokeWidth={1.6} />
-              {zoomed ? "还原" : "放大"}
+              {zoomed ? t("slideMeta.restore") : t("slideMeta.zoom")}
             </button>
           </div>
         )}
@@ -227,7 +230,7 @@ function AssociatedImageCard({
           )}
           onClick={() => setZoomed((z) => !z)}
           style={{ cursor: zoomed ? "zoom-out" : "zoom-in" }}
-          title={zoomed ? "点击还原" : "点击放大查看"}
+          title={zoomed ? t("slideMeta.clickRestore") : t("slideMeta.clickZoom")}
         >
           <canvas
             ref={canvasRef}
@@ -242,7 +245,7 @@ function AssociatedImageCard({
       ) : (
         <div className="flex h-[140px] flex-col items-center justify-center gap-1.5 text-tertiary">
           <ImageOff size={20} strokeWidth={1.4} />
-          <span className="text-[11px]">该切片未包含此附加图像</span>
+          <span className="text-[11px]">{t("slideMeta.noImage")}</span>
           {failed && (
             <button
               type="button"
@@ -253,7 +256,7 @@ function AssociatedImageCard({
               className="mt-0.5 flex cursor-pointer items-center gap-1 rounded-md border border-border px-2 py-0.5 text-[10.5px] text-secondary transition-colors hover:border-border-hover hover:text-foreground focus-ring"
             >
               <RefreshCw size={10} strokeWidth={1.6} />
-              重试
+              {t("common.retry")}
             </button>
           )}
         </div>
@@ -263,6 +266,7 @@ function AssociatedImageCard({
 }
 
 export function SlideMetaModal({ open, onClose, info }: SlideMetaModalProps) {
+  const { t, L } = useI18n();
   const [tab, setTab] = useState<TabId>("meta");
   const [propsOpen, setPropsOpen] = useState(true);
   const [propQuery, setPropQuery] = useState("");
@@ -349,10 +353,10 @@ export function SlideMetaModal({ open, onClose, info }: SlideMetaModalProps) {
 
   const tabs = useMemo(
     () => [
-      { id: "meta", label: "切片信息", icon: <Info size={13} strokeWidth={1.5} /> },
-      { id: "images", label: "标签与全貌", icon: <ImageIcon size={13} strokeWidth={1.5} /> },
+      { id: "meta", label: t("slideMeta.tabMeta"), icon: <Info size={13} strokeWidth={1.5} /> },
+      { id: "images", label: t("slideMeta.tabImages"), icon: <ImageIcon size={13} strokeWidth={1.5} /> },
     ],
-    [],
+    [t],
   );
 
   const handleCopyKey = async () => {
@@ -374,7 +378,7 @@ export function SlideMetaModal({ open, onClose, info }: SlideMetaModalProps) {
       delete next[key];
       return next;
     });
-    setRetryTick((t) => t + 1);
+    setRetryTick((x) => x + 1);
   };
 
   const mppX = info?.mpp ?? 0;
@@ -382,39 +386,42 @@ export function SlideMetaModal({ open, onClose, info }: SlideMetaModalProps) {
   const physicalSize =
     info && mppX > 0 && info.width > 0 && info.height > 0
       ? `${((info.width * mppX) / 1000).toFixed(2)} mm × ${((info.height * mppY) / 1000).toFixed(2)} mm`
-      : "未知";
+      : t("common.unknown");
 
   const renderMetaTab = () => {
     if (!info) {
-      return <div className="py-10 text-center text-xs text-tertiary">未选择切片</div>;
+      return <div className="py-10 text-center text-xs text-tertiary">{t("slideMeta.noSlide")}</div>;
     }
     return (
       <div>
-        <SectionTitle title="基本信息" meta={`${info.levels.length} 层金字塔`} />
+        <SectionTitle
+          title={t("slideMeta.basicInfo")}
+          meta={t("slideMeta.levelsCount", { n: info.levels.length })}
+        />
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-          <InfoCard label="切片名称" value={info.name || "—"} className="col-span-2 sm:col-span-1" />
-          <InfoCard label="扫描仪厂商" value={info.vendor || "未知"} />
+          <InfoCard label={t("slideMeta.slideName")} value={info.name || "—"} className="col-span-2 sm:col-span-1" />
+          <InfoCard label={t("slideMeta.vendor")} value={info.vendor || t("common.unknown")} />
           <InfoCard
-            label="物镜倍率"
-            value={info.objective_power > 0 ? `${info.objective_power}×` : "未知"}
+            label={t("slideMeta.objective")}
+            value={info.objective_power > 0 ? `${info.objective_power}×` : t("common.unknown")}
           />
-          <InfoCard label="分辨率 (X / Y)" value={`${fmtMpp(mppX)} / ${fmtMpp(mppY)} µm/px`} />
+          <InfoCard label={t("slideMeta.resolutionXY")} value={`${fmtMpp(mppX)} / ${fmtMpp(mppY)} µm/px`} />
           <InfoCard
-            label="像素尺寸"
+            label={t("slideMeta.pixelSize")}
             value={`${fmtInt(info.width)} × ${fmtInt(info.height)} px`}
             className="col-span-2 sm:col-span-1"
           />
-          <InfoCard label="物理尺寸" value={physicalSize} />
+          <InfoCard label={t("slideMeta.physicalSize")} value={physicalSize} />
           <InfoCard
-            label="组织区域 bbox"
+            label={t("slideMeta.bbox")}
             value={info.bbox?.length ? `[${info.bbox.join(", ")}]` : "—"}
             title={info.bbox?.join(", ")}
           />
-          <InfoCard label="金字塔层数" value={`${info.levels.length} 层`} />
-          <InfoCard label="文件大小" value={`${info.size_mb} MB`} />
+          <InfoCard label={t("slideMeta.levelCount")} value={t("slideMeta.levelsValue", { n: info.levels.length })} />
+          <InfoCard label={t("slideMeta.fileSize")} value={`${info.size_mb} MB`} />
 
           <div className="col-span-2 min-w-0 rounded-xl border border-border bg-background px-3 py-2 sm:col-span-3">
-            <div className="text-[10px] uppercase tracking-[0.08em] text-tertiary">稳定标识</div>
+            <div className="text-[10px] uppercase tracking-[0.08em] text-tertiary">{t("slideMeta.stableKey")}</div>
             <div className="mt-1 flex items-center gap-2">
               <code
                 className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground"
@@ -426,8 +433,8 @@ export function SlideMetaModal({ open, onClose, info }: SlideMetaModalProps) {
                 type="button"
                 onClick={handleCopyKey}
                 disabled={!info.key}
-                title={copied ? "已复制" : "复制稳定标识"}
-                aria-label="复制稳定标识"
+                title={copied ? t("common.copied") : t("slideMeta.copyKey")}
+                aria-label={t("slideMeta.copyKey")}
                 className={cn(
                   "flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border px-1.5 text-[10.5px] transition-colors focus-ring disabled:cursor-not-allowed disabled:opacity-30",
                   copied
@@ -436,29 +443,32 @@ export function SlideMetaModal({ open, onClose, info }: SlideMetaModalProps) {
                 )}
               >
                 {copied ? <Check size={11} strokeWidth={1.8} /> : <Copy size={11} strokeWidth={1.5} />}
-                {copied ? "已复制" : "复制"}
+                {copied ? t("common.copied") : t("common.copy")}
               </button>
             </div>
           </div>
         </div>
 
         <div className="mt-5">
-          <SectionTitle title="金字塔层级" meta={`${info.levels.length} 层`} />
+          <SectionTitle
+            title={t("slideMeta.pyramid")}
+            meta={t("slideMeta.levelsValue", { n: info.levels.length })}
+          />
           <div className="overflow-hidden rounded-xl border border-border">
             <table className="w-full border-collapse text-left text-[11px]">
               <thead className="bg-background text-tertiary">
                 <tr>
-                  <th className="px-3 py-2 font-medium">层级</th>
-                  <th className="px-3 py-2 font-medium">像素尺寸</th>
-                  <th className="px-3 py-2 font-medium">下采样</th>
-                  <th className="px-3 py-2 font-medium">分辨率</th>
+                  <th className="px-3 py-2 font-medium">{t("slideMeta.colLevel")}</th>
+                  <th className="px-3 py-2 font-medium">{t("slideMeta.pixelSize")}</th>
+                  <th className="px-3 py-2 font-medium">{t("slideMeta.colDownsample")}</th>
+                  <th className="px-3 py-2 font-medium">{t("slideMeta.colResolution")}</th>
                 </tr>
               </thead>
               <tbody>
                 {info.levels.length === 0 ? (
                   <tr>
                     <td colSpan={4} className="border-t border-border px-3 py-4 text-center text-tertiary">
-                      无层级信息
+                      {t("slideMeta.noLevels")}
                     </td>
                   </tr>
                 ) : (
@@ -491,7 +501,7 @@ export function SlideMetaModal({ open, onClose, info }: SlideMetaModalProps) {
               <ChevronRight size={13} strokeWidth={1.6} className="text-tertiary" />
             )}
             <span className="text-[11px] font-medium uppercase tracking-[0.1em] text-tertiary">
-              OpenSlide 原始属性
+              {t("slideMeta.rawProps")}
             </span>
             <span className="ml-auto text-[10.5px] tabnum text-tertiary">
               {propsOpen && propQuery.trim()
@@ -512,15 +522,15 @@ export function SlideMetaModal({ open, onClose, info }: SlideMetaModalProps) {
                   type="text"
                   value={propQuery}
                   onChange={(e) => setPropQuery(e.target.value)}
-                  placeholder="搜索属性名或值…"
-                  aria-label="搜索原始属性"
+                  placeholder={t("slideMeta.searchProps")}
+                  aria-label={t("slideMeta.searchPropsAria")}
                   className="h-8 w-full rounded-lg border border-border bg-background pl-8 pr-2.5 text-xs text-foreground placeholder:text-tertiary transition-colors hover:border-border-hover focus:border-border-hover focus:outline-none focus-ring"
                 />
               </div>
               <div className="max-h-52 overflow-auto rounded-xl border border-border">
                 {filteredProps.length === 0 ? (
                   <div className="px-3 py-5 text-center text-[11px] text-tertiary">
-                    {propEntries.length === 0 ? "该切片没有原始属性记录" : "没有匹配的属性"}
+                    {propEntries.length === 0 ? t("slideMeta.noProps") : t("slideMeta.noMatchingProps")}
                   </div>
                 ) : (
                   <table className="w-full border-collapse text-left">
@@ -548,13 +558,11 @@ export function SlideMetaModal({ open, onClose, info }: SlideMetaModalProps) {
 
   const renderImagesTab = () => {
     if (!info) {
-      return <div className="py-10 text-center text-xs text-tertiary">未选择切片</div>;
+      return <div className="py-10 text-center text-xs text-tertiary">{t("slideMeta.noSlide")}</div>;
     }
     return (
       <div className="space-y-3">
-        <p className="text-[11px] leading-relaxed text-tertiary">
-          点击图像可放大查看；条码标签方向不正时，点击「旋转」可将图像原地旋转 90°。
-        </p>
+        <p className="text-[11px] leading-relaxed text-tertiary">{t("slideMeta.imagesHint")}</p>
         {ASSOC_DEFS.map((def) => {
           const actual = resolveAssocName(info, def.name);
           if (def.optional && !actual) return null;
@@ -562,7 +570,7 @@ export function SlideMetaModal({ open, onClose, info }: SlideMetaModalProps) {
           return (
             <AssociatedImageCard
               key={cacheKey}
-              title={def.title}
+              title={L(def.titleZh, def.titleEn)}
               subtitle={def.subtitle}
               present={!!actual}
               state={assoc[cacheKey]}
@@ -578,14 +586,14 @@ export function SlideMetaModal({ open, onClose, info }: SlideMetaModalProps) {
     <MorphingDialog
       open={open}
       onClose={onClose}
-      title="切片信息"
-      subtitle={info ? info.name : "未选择切片"}
+      title={t("slideMeta.title")}
+      subtitle={info ? info.name : t("slideMeta.noSlide")}
       icon={<Info size={16} strokeWidth={1.5} />}
       widthClass="max-w-[720px]"
       bodyClassName="px-5 py-4"
       footer={
         <Button variant="primary" size="sm" onClick={onClose}>
-          关闭
+          {t("common.close")}
         </Button>
       }
     >

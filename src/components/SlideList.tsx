@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { slideThumb, type SlideMeta, type SkippedSlide } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { useI18n } from "@/lib/i18n";
 import { SpringSelect } from "@/components/ui/SpringSelect";
 import { AnimatedTabs } from "@/components/ui/AnimatedTabs";
 import { CompactSearchBar } from "@/components/ui/CompactSearchBar";
@@ -81,14 +82,6 @@ function Thumb({ id }: { id: string }) {
   );
 }
 
-/** Why the list is empty; `undefined` when it simply has not been read yet. */
-function emptyMessage(root: string, loaded: boolean, filtered: boolean) {
-  if (!root) return "请先选择数据目录";
-  if (!loaded) return undefined;
-  if (filtered) return "没有匹配的切片";
-  return "该目录下没有找到可识别的切片文件";
-}
-
 export function SlideList({
   slides,
   skipped,
@@ -105,6 +98,7 @@ export function SlideList({
   recent,
   onOpenRecent,
 }: Props) {
+  const { t } = useI18n();
   const [q, setQ] = useState("");
   const [site, setSite] = useState("all");
   const [tooth, setTooth] = useState("all");
@@ -140,12 +134,17 @@ export function SlideList({
 
   const iconBtn =
     "flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border border-border text-tertiary transition-colors hover:bg-surface-hover hover:text-foreground focus-ring";
-  const empty = emptyMessage(root, loaded, filtered);
+  const empty = !root
+    ? t("list.emptyNoRoot")
+    : !loaded
+      ? undefined
+      : filtered
+        ? t("list.emptyNoMatch")
+        : t("list.emptyDir");
 
-  {/* the collapsed rail and the footer each need one; sizes match their neighbours */}
   const help = (side: "right" | "top") => (
-    <DirectionalTooltip content="快捷键 (F1)" side={side} delayDuration={260}>
-      <button type="button" aria-label="快捷键" onClick={onOpenHelp} className={iconBtn}>
+    <DirectionalTooltip content={t("titlebar.shortcuts")} side={side} delayDuration={260}>
+      <button type="button" aria-label={t("list.shortcutsAria")} onClick={onOpenHelp} className={iconBtn}>
         <Keyboard size={13} strokeWidth={1.5} />
       </button>
     </DirectionalTooltip>
@@ -169,8 +168,8 @@ export function SlideList({
           collapsed ? "opacity-100" : "pointer-events-none opacity-0",
         )}
       >
-        <DirectionalTooltip content="展开切片库" side="right" delayDuration={260}>
-          <button type="button" aria-label="展开切片库" onClick={() => setCollapsed(false)} className={iconBtn}>
+        <DirectionalTooltip content={t("list.expand")} side="right" delayDuration={260}>
+          <button type="button" aria-label={t("list.expand")} onClick={() => setCollapsed(false)} className={iconBtn}>
             <ChevronsRight size={14} strokeWidth={1.5} />
           </button>
         </DirectionalTooltip>
@@ -178,8 +177,8 @@ export function SlideList({
         {/* the footer buttons live in the expanded panel, so the rail carries its own */}
         <div className="mt-auto flex flex-col items-center gap-2">
           {help("right")}
-          <DirectionalTooltip content="设置" side="right" delayDuration={260}>
-            <button type="button" aria-label="设置" onClick={onOpenSettings} className={iconBtn}>
+          <DirectionalTooltip content={t("list.settings")} side="right" delayDuration={260}>
+            <button type="button" aria-label={t("list.settings")} onClick={onOpenSettings} className={iconBtn}>
               <Settings size={13} strokeWidth={1.5} />
             </button>
           </DirectionalTooltip>
@@ -196,15 +195,15 @@ export function SlideList({
         <button
           type="button"
           onClick={() => setCollapsed(true)}
-          title="收起切片库"
-          aria-label="收起切片库"
+          title={t("list.collapse")}
+          aria-label={t("list.collapse")}
           className="group flex items-center gap-2 px-3 pb-2 pt-3 text-left focus-ring"
         >
           <div className="flex h-6 w-6 items-center justify-center rounded border border-border text-tertiary transition-colors group-hover:text-foreground">
             <PanelLeftClose size={13} strokeWidth={1.5} />
           </div>
           <div className="text-[11px] font-medium uppercase tracking-[0.12em] text-tertiary transition-colors group-hover:text-foreground">
-            切片库
+            {t("list.title")}
           </div>
           <span className="ml-auto text-[11px] tabnum text-tertiary">
             {shown.length}/{slides.length}
@@ -212,7 +211,7 @@ export function SlideList({
         </button>
 
         <div className="px-3">
-          <CompactSearchBar value={q} onChange={setQ} placeholder="搜索切片名称 / 编号..." />
+          <CompactSearchBar value={q} onChange={setQ} placeholder={t("list.searchPlaceholder")} />
           {/* The site tabs and the tooth filter each get a row of their own:
               side by side they did not fit the fixed sidebar width. */}
           {sites.length > 0 && (
@@ -220,7 +219,7 @@ export function SlideList({
               <AnimatedTabs
                 className="min-w-0"
                 tabsContainerClassName="w-full self-stretch bg-background overflow-x-auto"
-                tabs={[{ id: "all", label: "全部" }, ...sites.map((s) => ({ id: s, label: s }))]}
+                tabs={[{ id: "all", label: t("list.all") }, ...sites.map((s) => ({ id: s, label: s }))]}
                 activeTab={site}
                 onChange={setSite}
                 renderContent={false}
@@ -231,7 +230,7 @@ export function SlideList({
           {teeth.length > 1 && (
             <div className="mt-2">
               <SpringSelect
-                options={[{ value: "all", label: "全部牙位" }, ...teeth.map((t) => ({ value: t, label: t }))]}
+                options={[{ value: "all", label: t("list.allTeeth") }, ...teeth.map((x) => ({ value: x, label: x }))]}
                 value={tooth}
                 onChange={setTooth}
                 label=""
@@ -286,7 +285,11 @@ export function SlideList({
                   </div>
                 )}
                 <div className="mt-0.5 truncate text-[11px] tabnum text-tertiary">
-                  {s.levels} 级 · {s.tiles.toLocaleString()} 块 · {s.size_mb} MB
+                  {t("list.levelsTiles", {
+                    levels: s.levels,
+                    tiles: s.tiles.toLocaleString(),
+                    size: s.size_mb,
+                  })}
                 </div>
               </div>
             </button>
@@ -299,12 +302,14 @@ export function SlideList({
               type="button"
               onClick={() => setShowSkipped((v) => !v)}
               className="flex w-full cursor-pointer items-start gap-1.5 text-left text-foreground"
-              title={showSkipped ? "收起" : "查看是哪些文件夹"}
+              title={showSkipped ? t("list.skippedTitleHide") : t("list.skippedTitleShow")}
             >
               <TriangleAlert size={13} strokeWidth={1.6} className="mt-0.5 shrink-0 text-primary" />
               <span className="flex-1">
-                {skipped.length} 个文件夹无法识别为切片，已跳过
-                <span className="ml-1 text-tertiary">{showSkipped ? "收起" : "查看"}</span>
+                {t("list.skipped", { n: skipped.length })}
+                <span className="ml-1 text-tertiary">
+                  {showSkipped ? t("list.collapseShort") : t("list.view")}
+                </span>
               </span>
             </button>
             {showSkipped && (
@@ -324,13 +329,13 @@ export function SlideList({
           {showRecent && recent.length > 0 && (
             <div className="mb-1.5 rounded-lg border border-border bg-background p-1">
               <div className="flex items-center justify-between px-1 pb-1">
-                <span className="text-[10px] uppercase tracking-[0.08em] text-tertiary">最近打开</span>
+                <span className="text-[10px] uppercase tracking-[0.08em] text-tertiary">{t("list.recent")}</span>
                 <button
                   type="button"
                   className="cursor-pointer rounded px-1 text-[10px] text-tertiary hover:bg-surface-hover hover:text-foreground"
                   onClick={() => setShowRecent(false)}
                 >
-                  关闭
+                  {t("common.close")}
                 </button>
               </div>
               <ul className="space-y-0.5">
@@ -354,7 +359,7 @@ export function SlideList({
             </div>
           )}
           <div className="truncate px-1 pb-1 text-[10px] text-tertiary" title={root}>
-            {root || "未选择数据目录"}
+            {root || t("list.noRoot")}
           </div>
           <Button
             variant="outline"
@@ -363,7 +368,7 @@ export function SlideList({
             leftIcon={<FilePlus size={13} strokeWidth={1.5} />}
             onClick={onOpenFile}
           >
-            打开切片文件
+            {t("list.openFile")}
           </Button>
           <div className="flex gap-1">
             <Button
@@ -373,27 +378,27 @@ export function SlideList({
               leftIcon={root ? <PanelLeftOpen size={13} strokeWidth={1.5} /> : <FolderOpen size={13} strokeWidth={1.5} />}
               onClick={onPickRoot}
             >
-              {root ? "更换目录" : "选择目录"}
+              {root ? t("list.changeDir") : t("list.pickDir")}
             </Button>
             {recent.length > 0 && (
-              <DirectionalTooltip content="最近打开的文件" side="top" delayDuration={260}>
+              <DirectionalTooltip content={t("list.recentTitle")} side="top" delayDuration={260}>
                 <Button
                   variant="outline"
                   size="sm"
                   className={cn("h-7 w-8 px-0", showRecent && "bg-accent-dim text-primary")}
-                  aria-label="最近打开的文件"
+                  aria-label={t("list.recentTitle")}
                   onClick={() => setShowRecent((v) => !v)}
                 >
                   <Clock size={13} strokeWidth={1.5} />
                 </Button>
               </DirectionalTooltip>
             )}
-            <DirectionalTooltip content="重新扫描数据目录" side="top" delayDuration={260}>
+            <DirectionalTooltip content={t("list.rescanTitle")} side="top" delayDuration={260}>
               <Button
                 variant="outline"
                 size="sm"
                 className="h-7 w-8 px-0"
-                aria-label="重新扫描"
+                aria-label={t("list.rescan")}
                 disabled={loading || !root}
                 onClick={onReload}
               >
@@ -408,17 +413,17 @@ export function SlideList({
               variant="outline"
               size="sm"
               className="h-7 w-8 px-0"
-              aria-label="快捷键"
+              aria-label={t("list.shortcutsAria")}
               onClick={onOpenHelp}
             >
               <Keyboard size={13} strokeWidth={1.5} />
             </Button>
-            <DirectionalTooltip content="设置" side="top" delayDuration={260}>
+            <DirectionalTooltip content={t("list.settings")} side="top" delayDuration={260}>
               <Button
                 variant="outline"
                 size="sm"
                 className="h-7 w-8 px-0"
-                aria-label="设置"
+                aria-label={t("list.settings")}
                 onClick={onOpenSettings}
               >
                 <Settings size={13} strokeWidth={1.5} />

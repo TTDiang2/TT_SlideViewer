@@ -16,7 +16,14 @@ Tech stack: Tauri v2 + React 19 + TypeScript + Vite 5 + Tailwind CSS + lucide-re
 
 > Screenshots were taken with an earlier version; UI details follow 2.0.
 
-**Status:** a usable engineering release, not validated clinical software. The installer is not code-signed and the UI is Chinese only. See [Known limitations](#known-limitations) and the [disclaimer](#disclaimer).
+**Status — Maintenance Mode:** Version `2.0` is feature-complete and the project is now in **maintenance mode** — only bug fixes and critical compatibility patches are accepted, with no major new feature roadmap (no deep-learning segmentation models, no custom slide decoders beyond OpenSlide, no cloud collaboration). The UI supports **Chinese / English switching**; the Windows installer is unsigned. **For research and teaching only — not for clinical diagnosis.** See [Positioning](#positioning-vs-qupath), [Known limitations](#7-known-limitations), and the [disclaimer](#disclaimer).
+
+### Positioning (vs. QuPath)
+
+TT SlideViewer is deliberately scoped as a **lightweight, offline Windows WSI viewer that needs no JVM, no Python, and launches with a double-click** (~5 MB installer with OpenSlide 4.0.1 bundled).
+
+- **Good fit for TT SlideViewer**: fast daily browsing of `.mrxs / .svs / .ndpi / .tif` slides, side-by-side registered comparison, publication-ready ROI screenshots with scale bars and overlays, routine length/area/angle measurement with GeoJSON/CSV export, and instant classic stain-deconvolution (Ruifrok-Johnston + DoG) nuclei/IHC preview;
+- **Better fit for QuPath**: when you need batch scripting, deep-learning nuclear segmentation (Cellpose / StarDist / InstanSeg), multiplex fluorescence, or full quantitative pathology pipelines, use [QuPath](https://qupath.github.io/).
 
 ---
 
@@ -233,10 +240,10 @@ tt-slideviewer/
 ## 7. Known limitations
 
 - **Format support follows OpenSlide 4.0.1**: corrupt slides, missing companion files (for example `.mrxs` without its dataset folder) or unsupported compression cannot be opened.
-- **The installer is not code-signed**, so SmartScreen shows an "unknown publisher" warning on first run.
+- **UI language & platform**: supports Chinese and English UI switching (via the title bar toggle or Settings: System / 简体中文 / English); Windows only.
+- **Unsigned installer & Windows SmartScreen**: the Windows installer is not code-signed. On first launch, Windows SmartScreen will display *"Windows protected your PC / Unknown publisher"*. Click **"More info" → "Run anyway"** to proceed, or verify the SHA256 digest on the Release page / build locally from source with `npm run tauri build`.
 - **Installation on a clean machine is not fully tested**: automatic WebView2 bootstrap, mixed-DPI multi-monitor setups and Windows 10.
 - **Process memory exceeds the cache budget**: the status bar counts tile bitmaps only; WebView2 and decoding add overhead. Lower the cache budget on memory-constrained machines.
-- **Chinese UI only; Windows only.**
 - **Rotated-view export**: ROI export reads the axis-aligned layer-0 bounding box of the visible region without baking screen rotation/flip into pixels; display adjustments are applied.
 - **Dual registration is a 2D affine approximation**: locking uses centre offset, scale ratio and angle delta; flips are not part of the registration relation and reset alignment clears them.
 

@@ -10,6 +10,7 @@ import {
   type SkippedSlide,
 } from "@/lib/ipc";
 import { SaveQueue } from "@/lib/saveQueue";
+import { useI18n } from "@/lib/i18n";
 import { migrateKey as migrateKeyInMap } from "@/lib/slideKey";
 import type { Annotation } from "@/lib/types";
 
@@ -187,6 +188,9 @@ export function useAnnotations(
   onError.current = hooks.onError;
   const onEdit = useRef(hooks.onEdit);
   onEdit.current = hooks.onEdit;
+  const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
 
   const queueRef = useRef<SaveQueue<Record<string, Annotation[]>> | null>(null);
   if (!queueRef.current) {
@@ -196,7 +200,7 @@ export function useAnnotations(
       },
       {
         debounceMs: SAVE_DELAY,
-        onError: (e) => onError.current(`标注保存失败：${String(e)}`),
+        onError: (e) => onError.current(`${tRef.current("toast.annotationsSaveFailed")}${String(e)}`),
       },
     );
   }
@@ -218,10 +222,10 @@ export function useAnnotations(
         loadedRef.current = true;
         setAll(parsed);
         if (r.recovered_from) {
-          onError.current(`标注文件损坏，已另存为：${r.recovered_from}。本次从空标注开始，旧文件没有被覆盖。`);
+          onError.current(tRef.current("toast.annotationsCorrupt", { path: r.recovered_from }));
         }
       })
-      .catch((e) => onError.current(`标注读取失败：${String(e)}`))
+      .catch((e) => onError.current(`${tRef.current("toast.annotationsReadFailed")}${String(e)}`))
       .finally(() => alive && setLoaded(true));
     return () => {
       alive = false;

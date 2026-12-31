@@ -30,6 +30,7 @@ import {
   magnificationToScale,
   scaleToMagnification,
 } from "@/lib/magnification";
+import { countCategoryLabel, useI18n } from "@/lib/i18n";
 
 interface Props {
   tool: Tool;
@@ -102,22 +103,25 @@ export function ToolBar(props: Props) {
     onCountCategory,
     onStartAutoCountRoi,
   } = props;
+  const { t, locale } = useI18n();
+  const catLabel = countCategoryLabel(locale, countCategory.name);
 
-  const toggle = (t: Tool) => onTool(tool === t ? "pan" : t);
+  const toggle = (x: Tool) => onTool(tool === x ? "pan" : x);
 
   return (
     <div className="pointer-events-none absolute bottom-4 left-1/2 z-30 flex -translate-x-1/2 flex-col items-center gap-1.5">
       {tool === "count" && (
         <div className="pointer-events-auto flex items-center gap-1 rounded-lg border border-border bg-[color-mix(in_srgb,var(--bg-panel)_88%,transparent)] px-1.5 py-1 shadow-sm backdrop-blur-[12px]">
-          <span className="px-1 text-[10px] uppercase tracking-[0.08em] text-tertiary">计数分类</span>
+          <span className="px-1 text-[10px] uppercase tracking-[0.08em] text-tertiary">{t("tool.countCategory")}</span>
           {COUNT_CATEGORIES.map((c) => {
             const active = countCategory.name === c.name;
+            const label = countCategoryLabel(locale, c.name);
             return (
               <button
                 key={c.name}
                 type="button"
                 aria-pressed={active}
-                title={`计数：${c.name}`}
+                title={t("tool.countTitle", { cat: label })}
                 onClick={() => onCountCategory(c)}
                 className={cn(
                   "flex h-6 cursor-pointer items-center gap-1.5 rounded-md border px-2 text-[11px] transition-colors focus-ring",
@@ -130,7 +134,7 @@ export function ToolBar(props: Props) {
                   className="h-2.5 w-2.5 rounded-full border border-black/15"
                   style={{ background: c.color }}
                 />
-                {c.name}
+                {label}
               </button>
             );
           })}
@@ -140,11 +144,11 @@ export function ToolBar(props: Props) {
               <button
                 type="button"
                 onClick={onStartAutoCountRoi}
-                title="拖动框选 ROI 区域，松开后自动计数（H&E / IHC）"
+                title={t("tool.autoCountTitle")}
                 className="flex h-6 cursor-pointer items-center gap-1 rounded-md border border-[color-mix(in_srgb,var(--accent)_50%,transparent)] bg-accent-dim px-2 text-[11px] font-medium text-primary transition-colors hover:bg-accent-dim focus-ring"
               >
                 <ScanSearch size={12} strokeWidth={1.8} />
-                框选自动计数
+                {t("tool.autoCount")}
               </button>
             </>
           )}
@@ -152,24 +156,24 @@ export function ToolBar(props: Props) {
       )}
 
       <div className="toolbar-float pointer-events-auto flex items-center gap-0.5 px-1.5 py-1">
-        <TB label="缩小 (−)" onClick={() => onZoom(1 / 1.35)}>
+        <TB label={t("tool.zoomOut")} onClick={() => onZoom(1 / 1.35)}>
           <Minus size={15} strokeWidth={1.5} />
         </TB>
-        <TB label="放大 (+)" onClick={() => onZoom(1.35)}>
+        <TB label={t("tool.zoomIn")} onClick={() => onZoom(1.35)}>
           <Plus size={15} strokeWidth={1.5} />
         </TB>
-        <TB label="适应窗口 (0)" onClick={onFit}>
+        <TB label={t("tool.fit")} onClick={onFit}>
           <Scan size={15} strokeWidth={1.5} />
         </TB>
-        <TB label="100% 实际像素" onClick={onActual}>
+        <TB label={t("tool.actual")} onClick={onActual}>
           <Maximize size={14} strokeWidth={1.5} />
         </TB>
         <Sep />
-        <TB label="平移 (H，或按住空格)" active={tool === "pan"} onClick={() => onTool("pan")}>
+        <TB label={t("tool.pan")} active={tool === "pan"} onClick={() => onTool("pan")}>
           <Hand size={15} strokeWidth={1.5} />
         </TB>
         <TB
-          label={!canMeasure ? "测量距离（这张切片没有比例标定）" : "测量距离 (M)"}
+          label={!canMeasure ? t("tool.measureDisabled") : t("tool.measure")}
           active={tool === "measure"}
           disabled={!canMeasure}
           onClick={() => toggle("measure")}
@@ -177,36 +181,36 @@ export function ToolBar(props: Props) {
           <Ruler size={15} strokeWidth={1.5} />
         </TB>
         <Sep />
-        <TB label="多边形面积 (G)" active={tool === "polygon"} onClick={() => toggle("polygon")}>
+        <TB label={t("tool.polygon")} active={tool === "polygon"} onClick={() => toggle("polygon")}>
           <Pentagon size={15} strokeWidth={1.5} />
         </TB>
-        <TB label="椭圆面积 (O)" active={tool === "ellipse"} onClick={() => toggle("ellipse")}>
+        <TB label={t("tool.ellipse")} active={tool === "ellipse"} onClick={() => toggle("ellipse")}>
           <Circle size={15} strokeWidth={1.5} />
         </TB>
-        <TB label="折线长度 (L)" active={tool === "polyline"} onClick={() => toggle("polyline")}>
+        <TB label={t("tool.polyline")} active={tool === "polyline"} onClick={() => toggle("polyline")}>
           <Spline size={15} strokeWidth={1.5} />
         </TB>
-        <TB label="角度测量 (N)" active={tool === "angle"} onClick={() => toggle("angle")}>
+        <TB label={t("tool.angle")} active={tool === "angle"} onClick={() => toggle("angle")}>
           <MoveUpRight size={15} strokeWidth={1.5} />
         </TB>
-        <TB label={`计数 (C) · 当前 ${countCategory.name}`} active={tool === "count"} onClick={() => toggle("count")}>
+        <TB label={t("tool.count", { cat: catLabel })} active={tool === "count"} onClick={() => toggle("count")}>
           <Hash size={15} strokeWidth={1.5} />
         </TB>
         <Sep />
-        <TB label="矩形标注 (R)" active={tool === "rect"} onClick={() => toggle("rect")}>
+        <TB label={t("tool.rect")} active={tool === "rect"} onClick={() => toggle("rect")}>
           <Square size={14} strokeWidth={1.5} />
         </TB>
-        <TB label="箭头标注 (A)" active={tool === "arrow"} onClick={() => toggle("arrow")}>
+        <TB label={t("tool.arrow")} active={tool === "arrow"} onClick={() => toggle("arrow")}>
           <ArrowUpRight size={15} strokeWidth={1.5} />
         </TB>
-        <TB label="自由绘制 (P)" active={tool === "freehand"} onClick={() => toggle("freehand")}>
+        <TB label={t("tool.freehand")} active={tool === "freehand"} onClick={() => toggle("freehand")}>
           <Pencil size={14} strokeWidth={1.5} />
         </TB>
-        <TB label="文字标注 (T)" active={tool === "text"} onClick={() => toggle("text")}>
+        <TB label={t("tool.text")} active={tool === "text"} onClick={() => toggle("text")}>
           <Type size={14} strokeWidth={1.5} />
         </TB>
         <Sep />
-        <DirectionalTooltip content="导出图像 (Ctrl+S)" side="top" delayDuration={260}>
+        <DirectionalTooltip content={t("tool.export")} side="top" delayDuration={260}>
           <OriginDropdown
             side="top"
             hideChevron
@@ -219,20 +223,20 @@ export function ToolBar(props: Props) {
             items={[
               {
                 id: "view",
-                label: "导出图像…",
+                label: t("tool.exportMenu"),
                 icon: <Camera size={14} strokeWidth={1.5} />,
                 onSelect: () => onShot("view"),
               },
               {
                 id: "rect",
-                label: "框选区域导出",
+                label: t("tool.exportRect"),
                 icon: <MousePointerSquareDashed size={14} strokeWidth={1.5} />,
                 onSelect: () => onShot("rect"),
               },
             ]}
           />
         </DirectionalTooltip>
-        <TB label="双联对比 (V)" active={dual} onClick={onDual}>
+        <TB label={t("tool.dual")} active={dual} onClick={onDual}>
           <Columns2 size={15} strokeWidth={1.5} />
         </TB>
       </div>
@@ -265,6 +269,7 @@ export function MagPresetBar({
   onActual,
   onZoom,
 }: MagPresetBarProps) {
+  const { t } = useI18n();
   const calibrated = objectivePower > 0;
   const presets = calibrated ? availableMagPresets(objectivePower) : [];
   const mag = calibrated ? scaleToMagnification(scale, objectivePower) : 0;
@@ -279,14 +284,14 @@ export function MagPresetBar({
   }
   return (
     <div className="pointer-events-auto inline-flex items-center gap-0.5 rounded-lg border border-border bg-[color-mix(in_srgb,var(--bg-panel)_88%,transparent)] px-1 py-1 shadow-sm backdrop-blur-[12px]">
-      <span className="px-1 text-[10px] uppercase tracking-[0.08em] text-tertiary">倍率</span>
+      <span className="px-1 text-[10px] uppercase tracking-[0.08em] text-tertiary">{t("tool.mag")}</span>
       {calibrated &&
         presets.map((m) => (
           <button
             key={m}
             type="button"
             aria-pressed={activePreset === m}
-            title={`切换到 ${m}×`}
+            title={t("tool.magTitle", { m })}
             onClick={() => onZoomToScale(magnificationToScale(m, objectivePower))}
             className={cn(MAG_BTN, activePreset === m && MAG_ACTIVE)}
           >
@@ -294,24 +299,24 @@ export function MagPresetBar({
           </button>
         ))}
       {calibrated && <div className="mx-0.5 h-4 w-px bg-border" />}
-      <button type="button" className={MAG_BTN} title="适应窗口 (0)" onClick={onFit}>
-        适应
+      <button type="button" className={MAG_BTN} title={t("tool.fit")} onClick={onFit}>
+        {t("tool.fitShort")}
       </button>
-      <button type="button" className={MAG_BTN} title="100% 实际像素 (1:1)" onClick={onActual}>
+      <button type="button" className={MAG_BTN} title={t("tool.actualTitle")} onClick={onActual}>
         1:1
       </button>
       {!calibrated && (
         <>
-          <button type="button" className={MAG_BTN} title="缩小 (−)" onClick={() => onZoom(1 / 1.35)}>
+          <button type="button" className={MAG_BTN} title={t("tool.zoomOut")} onClick={() => onZoom(1 / 1.35)}>
             −
           </button>
-          <button type="button" className={MAG_BTN} title="放大 (+)" onClick={() => onZoom(1.35)}>
+          <button type="button" className={MAG_BTN} title={t("tool.zoomIn")} onClick={() => onZoom(1.35)}>
             +
           </button>
         </>
       )}
       {calibrated && (
-        <span className="px-1 text-[10px] tabnum text-tertiary" title="当前等效倍率">
+        <span className="px-1 text-[10px] tabnum text-tertiary" title={t("tool.currentMag")}>
           {formatMagnification(scale, objectivePower)}
         </span>
       )}

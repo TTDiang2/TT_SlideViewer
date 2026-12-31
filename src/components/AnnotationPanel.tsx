@@ -27,6 +27,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { cn } from "@/lib/utils";
+import { countCategoryLabel, useI18n, type DictKey } from "@/lib/i18n";
 
 export interface AnnotationPanelItem {
   id: string;
@@ -71,44 +72,45 @@ type TypeGroup = "measure" | "shape" | "count" | "text";
 type FilterKey = "all" | TypeGroup;
 
 interface TypeMeta {
-  label: string;
+  labelKey?: DictKey;
+  label?: string;
   group: TypeGroup;
   icon: LucideIcon;
 }
 
 const TYPE_META: Record<string, TypeMeta> = {
-  measure: { label: "测距", group: "measure", icon: Ruler },
-  distance: { label: "测距", group: "measure", icon: Ruler },
-  ruler: { label: "测距", group: "measure", icon: Ruler },
-  测距: { label: "测距", group: "measure", icon: Ruler },
-  angle: { label: "角度", group: "measure", icon: MoveUpRight },
-  角度: { label: "角度", group: "measure", icon: MoveUpRight },
-  rect: { label: "矩形", group: "shape", icon: Square },
-  rectangle: { label: "矩形", group: "shape", icon: Square },
-  矩形: { label: "矩形", group: "shape", icon: Square },
-  polygon: { label: "多边形", group: "shape", icon: Pentagon },
-  多边形: { label: "多边形", group: "shape", icon: Pentagon },
-  ellipse: { label: "椭圆", group: "shape", icon: Circle },
-  circle: { label: "椭圆", group: "shape", icon: Circle },
-  oval: { label: "椭圆", group: "shape", icon: Circle },
-  椭圆: { label: "椭圆", group: "shape", icon: Circle },
-  polyline: { label: "折线", group: "shape", icon: Spline },
-  line: { label: "折线", group: "shape", icon: Spline },
-  折线: { label: "折线", group: "shape", icon: Spline },
-  arrow: { label: "箭头", group: "shape", icon: ArrowUpRight },
-  箭头: { label: "箭头", group: "shape", icon: ArrowUpRight },
-  freehand: { label: "手绘", group: "shape", icon: PenLine },
-  手绘: { label: "手绘", group: "shape", icon: PenLine },
-  text: { label: "文字", group: "text", icon: Type },
-  文字: { label: "文字", group: "text", icon: Type },
-  count: { label: "计数", group: "count", icon: Hash },
-  point: { label: "计数", group: "count", icon: Hash },
-  marker: { label: "计数", group: "count", icon: Hash },
-  dot: { label: "计数", group: "count", icon: Hash },
-  计数: { label: "计数", group: "count", icon: Hash },
+  measure: { labelKey: "panel.type.distance", group: "measure", icon: Ruler },
+  distance: { labelKey: "panel.type.distance", group: "measure", icon: Ruler },
+  ruler: { labelKey: "panel.type.distance", group: "measure", icon: Ruler },
+  测距: { labelKey: "panel.type.distance", group: "measure", icon: Ruler },
+  angle: { labelKey: "panel.type.angle", group: "measure", icon: MoveUpRight },
+  角度: { labelKey: "panel.type.angle", group: "measure", icon: MoveUpRight },
+  rect: { labelKey: "panel.type.rect", group: "shape", icon: Square },
+  rectangle: { labelKey: "panel.type.rect", group: "shape", icon: Square },
+  矩形: { labelKey: "panel.type.rect", group: "shape", icon: Square },
+  polygon: { labelKey: "panel.type.polygon", group: "shape", icon: Pentagon },
+  多边形: { labelKey: "panel.type.polygon", group: "shape", icon: Pentagon },
+  ellipse: { labelKey: "panel.type.ellipse", group: "shape", icon: Circle },
+  circle: { labelKey: "panel.type.ellipse", group: "shape", icon: Circle },
+  oval: { labelKey: "panel.type.ellipse", group: "shape", icon: Circle },
+  椭圆: { labelKey: "panel.type.ellipse", group: "shape", icon: Circle },
+  polyline: { labelKey: "panel.type.polyline", group: "shape", icon: Spline },
+  line: { labelKey: "panel.type.polyline", group: "shape", icon: Spline },
+  折线: { labelKey: "panel.type.polyline", group: "shape", icon: Spline },
+  arrow: { labelKey: "panel.type.arrow", group: "shape", icon: ArrowUpRight },
+  箭头: { labelKey: "panel.type.arrow", group: "shape", icon: ArrowUpRight },
+  freehand: { labelKey: "panel.type.freehand", group: "shape", icon: PenLine },
+  手绘: { labelKey: "panel.type.freehand", group: "shape", icon: PenLine },
+  text: { labelKey: "panel.type.text", group: "text", icon: Type },
+  文字: { labelKey: "panel.type.text", group: "text", icon: Type },
+  count: { labelKey: "panel.type.count", group: "count", icon: Hash },
+  point: { labelKey: "panel.type.count", group: "count", icon: Hash },
+  marker: { labelKey: "panel.type.count", group: "count", icon: Hash },
+  dot: { labelKey: "panel.type.count", group: "count", icon: Hash },
+  计数: { labelKey: "panel.type.count", group: "count", icon: Hash },
 };
 
-const FALLBACK_META: TypeMeta = { label: "标注", group: "shape", icon: CircleDot };
+const FALLBACK_META: TypeMeta = { labelKey: "panel.type.annotation", group: "shape", icon: CircleDot };
 
 function getTypeMeta(type: string, category?: string): TypeMeta {
   const key = (type || "").trim().toLowerCase();
@@ -118,27 +120,27 @@ function getTypeMeta(type: string, category?: string): TypeMeta {
   const cat = (category || "").trim().toLowerCase();
   if (cat) {
     if (/meas|distance|angle|ruler|测距|测量|角度/.test(cat)) {
-      return { label: "测量", group: "measure", icon: Ruler };
+      return { labelKey: "panel.type.measure", group: "measure", icon: Ruler };
     }
     if (/count|point|marker|计数/.test(cat)) {
-      return { label: "计数", group: "count", icon: Hash };
+      return { labelKey: "panel.type.count", group: "count", icon: Hash };
     }
     if (/text|label|文字/.test(cat)) {
-      return { label: "文字", group: "text", icon: Type };
+      return { labelKey: "panel.type.text", group: "text", icon: Type };
     }
     if (/shape|rect|polygon|ellipse|arrow|freehand|形状|矩形|多边形|椭圆|折线|箭头|手绘/.test(cat)) {
-      return { label: "形状", group: "shape", icon: Square };
+      return { labelKey: "panel.type.shape", group: "shape", icon: Square };
     }
   }
-  return type ? { ...FALLBACK_META, label: type } : FALLBACK_META;
+  return type ? { ...FALLBACK_META, labelKey: undefined, label: type } : FALLBACK_META;
 }
 
-const FILTERS: { key: FilterKey; label: string }[] = [
-  { key: "all", label: "全部" },
-  { key: "measure", label: "测量" },
-  { key: "shape", label: "形状" },
-  { key: "count", label: "计数" },
-  { key: "text", label: "文字" },
+const FILTERS: { key: FilterKey; labelKey: DictKey }[] = [
+  { key: "all", labelKey: "panel.filter.all" },
+  { key: "measure", labelKey: "panel.filter.measure" },
+  { key: "shape", labelKey: "panel.filter.shape" },
+  { key: "count", labelKey: "panel.filter.count" },
+  { key: "text", labelKey: "panel.filter.text" },
 ];
 
 const COLOR_PALETTE = ["#e24b4a", "#e07a2f", "#d4a017", "#2f9e6b", "#3b82f6", "#8b5cf6"];
@@ -169,6 +171,7 @@ export function AnnotationPanel({
   onImportGeoJson,
   onStartAutoCountRoi,
 }: AnnotationPanelProps) {
+  const { t, locale } = useI18n();
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FilterKey>("all");
   const [openColorId, setOpenColorId] = useState<string | null>(null);
@@ -177,6 +180,9 @@ export function AnnotationPanel({
   const [confirmClear, setConfirmClear] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const cancelledEditRef = useRef(false);
+
+  const labelOf = (meta: TypeMeta) =>
+    meta.labelKey ? t(meta.labelKey) : meta.label ?? t("panel.type.annotation");
 
   useEffect(() => {
     if (editingId) {
@@ -244,20 +250,21 @@ export function AnnotationPanel({
       const meta = metaById.get(item.id) ?? FALLBACK_META;
       if (filter !== "all" && meta.group !== filter) return false;
       if (!q) return true;
+      const label = meta.labelKey ? t(meta.labelKey) : meta.label ?? "";
       const haystack = [
         item.label,
         item.text,
         item.category,
         item.summary,
         item.type,
-        meta.label,
+        label,
       ]
         .filter(Boolean)
         .join(" ")
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [items, filter, query, metaById]);
+  }, [items, filter, query, metaById, t]);
 
   const countTotal = useMemo(() => counts.reduce((sum, c) => sum + c.count, 0), [counts]);
 
@@ -280,13 +287,13 @@ export function AnnotationPanel({
 
   return (
     <aside
-      aria-label="标注与测量"
+      aria-label={t("panel.title")}
       className="flex h-full w-[272px] shrink-0 flex-col overflow-hidden border-l border-border bg-surface-raised"
     >
       {/* Header */}
       <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2.5">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          <h2 className="truncate text-xs font-medium text-foreground">标注与测量</h2>
+          <h2 className="truncate text-xs font-medium text-foreground">{t("panel.title")}</h2>
           <span className="inline-flex h-4 min-w-[18px] items-center justify-center rounded-full border border-border bg-background px-1 text-[10px] font-medium tabnum text-secondary">
             {items.length}
           </span>
@@ -295,8 +302,8 @@ export function AnnotationPanel({
           <button
             type="button"
             onClick={onStartAutoCountRoi}
-            aria-label="框选自动计数"
-            title="框选 ROI 自动计数（H&E / IHC）"
+            aria-label={t("panel.autoCount")}
+            title={t("panel.autoCountTitle")}
             className={cn(ICON_BTN, "hover:text-primary")}
           >
             <ScanSearch size={12} strokeWidth={1.6} />
@@ -305,9 +312,9 @@ export function AnnotationPanel({
         <button
           type="button"
           onClick={onToggleAllHidden}
-          aria-label={allHidden ? "显示全部标注" : "隐藏全部标注"}
+          aria-label={allHidden ? t("panel.showAllAria") : t("panel.hideAllAria")}
           aria-pressed={allHidden}
-          title={allHidden ? "显示全部" : "隐藏全部"}
+          title={allHidden ? t("panel.showAll") : t("panel.hideAll")}
           className={cn(
             ICON_BTN,
             allHidden && "border-[color-mix(in_srgb,var(--accent)_45%,transparent)] bg-accent-dim text-primary",
@@ -318,8 +325,8 @@ export function AnnotationPanel({
         <button
           type="button"
           onClick={onClose}
-          aria-label="关闭标注面板"
-          title="关闭"
+          aria-label={t("panel.closeAria")}
+          title={t("common.close")}
           className={ICON_BTN}
         >
           <X size={12} strokeWidth={1.6} />
@@ -338,14 +345,14 @@ export function AnnotationPanel({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索标注名称 / 数值…"
-            aria-label="搜索标注"
+            placeholder={t("panel.searchPlaceholder")}
+            aria-label={t("panel.searchAria")}
             className="h-8 w-full rounded-lg border border-border bg-background pl-8 pr-7 text-xs text-foreground placeholder:text-tertiary transition-colors hover:border-border-hover focus:border-border-hover focus:outline-none focus-ring"
           />
           {query && (
             <button
               type="button"
-              aria-label="清空搜索"
+              aria-label={t("common.clearSearch")}
               onClick={() => setQuery("")}
               className="absolute right-2 top-1/2 flex h-4 w-4 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full text-tertiary transition-colors hover:bg-surface-hover hover:text-foreground"
             >
@@ -370,7 +377,7 @@ export function AnnotationPanel({
                     : "border-border bg-background text-secondary hover:border-border-hover hover:text-foreground",
                 )}
               >
-                {f.label}
+                {t(f.labelKey)}
                 <span className={cn("text-[9.5px] tabnum", active ? "text-primary" : "text-tertiary")}>
                   {groupCounts[f.key]}
                 </span>
@@ -385,9 +392,10 @@ export function AnnotationPanel({
         {counts.length > 0 && (
           <div className="mb-2 rounded-xl border border-border bg-background p-2.5">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-medium text-foreground">计数统计</span>
+              <span className="text-[11px] font-medium text-foreground">{t("panel.countStats")}</span>
               <span className="text-[10px] text-tertiary">
-                合计 <span className="font-medium tabnum text-foreground">{countTotal.toLocaleString()}</span>
+                {t("panel.total")}{" "}
+                <span className="font-medium tabnum text-foreground">{countTotal.toLocaleString()}</span>
               </span>
             </div>
             <ul className="mt-1.5 space-y-1">
@@ -398,7 +406,7 @@ export function AnnotationPanel({
                     style={{ backgroundColor: c.color }}
                   />
                   <span className="min-w-0 flex-1 truncate text-secondary" title={c.category}>
-                    {c.category || "未分类"}
+                    {c.category ? countCategoryLabel(locale, c.category) : t("panel.uncategorized")}
                   </span>
                   <span className="shrink-0 font-medium tabnum text-foreground">
                     {c.count.toLocaleString()}
@@ -411,9 +419,9 @@ export function AnnotationPanel({
 
         {items.length === 0 ? (
           <div className="px-3 py-10 text-center text-[11px] leading-relaxed text-tertiary">
-            暂无标注
+            {t("panel.emptyTitle")}
             <br />
-            使用工具栏的测量或标注工具在切片上绘制
+            {t("panel.emptyHint")}
             {onStartAutoCountRoi && (
               <div className="mt-3 flex justify-center">
                 <Button
@@ -423,20 +431,21 @@ export function AnnotationPanel({
                   leftIcon={<ScanSearch size={12} strokeWidth={1.6} />}
                   onClick={onStartAutoCountRoi}
                 >
-                  框选自动计数
+                  {t("panel.autoCount")}
                 </Button>
               </div>
             )}
           </div>
         ) : filtered.length === 0 ? (
-          <div className="px-3 py-10 text-center text-[11px] text-tertiary">没有匹配的标注</div>
+          <div className="px-3 py-10 text-center text-[11px] text-tertiary">{t("panel.noMatch")}</div>
         ) : (
           <div className="space-y-1">
             {filtered.map((item) => {
               const meta = metaById.get(item.id) ?? getTypeMeta(item.type, item.category);
               const Icon = meta.icon;
               const selected = selectedId === item.id;
-              const displayName = item.label?.trim() || item.text?.trim() || meta.label;
+              const typeLabel = labelOf(meta);
+              const displayName = item.label?.trim() || item.text?.trim() || typeLabel;
               const editing = editingId === item.id;
               const colorOpen = openColorId === item.id;
 
@@ -456,8 +465,8 @@ export function AnnotationPanel({
                     <div className="relative shrink-0">
                       <button
                         type="button"
-                        aria-label="修改颜色"
-                        title="修改颜色"
+                        aria-label={t("panel.color")}
+                        title={t("panel.color")}
                         onClick={() => setOpenColorId(colorOpen ? null : item.id)}
                         className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-full transition-transform hover:scale-110 focus-ring"
                       >
@@ -479,7 +488,7 @@ export function AnnotationPanel({
                                 <button
                                   key={c}
                                   type="button"
-                                  aria-label={`颜色 ${c}`}
+                                  aria-label={t("panel.colorTitle", { c })}
                                   title={c}
                                   onClick={() => {
                                     onChangeColor(item.id, c);
@@ -528,8 +537,8 @@ export function AnnotationPanel({
                             setEditingId(null);
                           }
                         }}
-                        placeholder="名称 / 备注"
-                        aria-label="编辑标注名称"
+                        placeholder={t("panel.namePlaceholder")}
+                        aria-label={t("panel.editNameAria")}
                         className="h-6 min-w-0 flex-1 rounded-md border border-border-hover bg-background px-1.5 text-[11px] text-foreground focus:outline-none focus-ring"
                       />
                     ) : (
@@ -537,7 +546,7 @@ export function AnnotationPanel({
                         type="button"
                         onClick={() => onSelect(item.id)}
                         onDoubleClick={() => startEdit(item)}
-                        title={`${displayName}（双击重命名）`}
+                        title={t("panel.dblClickRename", { name: displayName })}
                         className="min-w-0 flex-1 cursor-pointer truncate rounded text-left text-[11px] font-medium text-foreground focus-ring"
                       >
                         {displayName}
@@ -547,8 +556,8 @@ export function AnnotationPanel({
                     {!editing && (
                       <button
                         type="button"
-                        aria-label="重命名"
-                        title="重命名"
+                        aria-label={t("panel.rename")}
+                        title={t("panel.rename")}
                         onClick={() => startEdit(item)}
                         className={ROW_ACTION}
                       >
@@ -557,8 +566,8 @@ export function AnnotationPanel({
                     )}
                     <button
                       type="button"
-                      aria-label={item.hidden ? "显示标注" : "隐藏标注"}
-                      title={item.hidden ? "显示标注" : "隐藏标注"}
+                      aria-label={item.hidden ? t("panel.showAnnotation") : t("panel.hideAnnotation")}
+                      title={item.hidden ? t("panel.showAnnotation") : t("panel.hideAnnotation")}
                       onClick={() => onToggleHidden(item.id)}
                       className={cn(ROW_ACTION, item.hidden && "text-primary")}
                     >
@@ -570,8 +579,8 @@ export function AnnotationPanel({
                     </button>
                     <button
                       type="button"
-                      aria-label="定位到标注"
-                      title="定位到标注中心"
+                      aria-label={t("panel.jumpAria")}
+                      title={t("panel.jumpTitle")}
                       onClick={() => onJump(item.id)}
                       className={ROW_ACTION}
                     >
@@ -579,8 +588,8 @@ export function AnnotationPanel({
                     </button>
                     <button
                       type="button"
-                      aria-label="删除标注"
-                      title="删除标注"
+                      aria-label={t("panel.deleteAnnotation")}
+                      title={t("panel.deleteAnnotation")}
                       onClick={() => onDelete(item.id)}
                       className={cn(ROW_ACTION, "hover:bg-red-500/10 hover:text-red-500")}
                     >
@@ -591,7 +600,7 @@ export function AnnotationPanel({
                   <div className="mt-1 flex items-center gap-1.5 pl-1">
                     <span className="inline-flex shrink-0 items-center gap-1 rounded border border-border bg-surface-hover/60 px-1.5 py-0.5 text-[10px] text-secondary">
                       <Icon size={10} strokeWidth={1.6} style={{ color: item.color }} />
-                      {meta.label}
+                      {typeLabel}
                     </span>
                     <span
                       className="ml-auto min-w-0 truncate text-right text-[11px] tabnum text-secondary"
@@ -612,9 +621,9 @@ export function AnnotationPanel({
         {confirmClear ? (
           <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-2">
             <p className="text-[11px] leading-relaxed text-foreground">
-              确定清空全部 {items.length} 条标注？
+              {t("panel.confirmClear", { n: items.length })}
             </p>
-            <p className="mt-0.5 text-[10px] text-tertiary">此操作不可撤销。</p>
+            <p className="mt-0.5 text-[10px] text-tertiary">{t("panel.confirmIrreversible")}</p>
             <div className="mt-2 flex gap-1.5">
               <Button
                 variant="destructive"
@@ -625,7 +634,7 @@ export function AnnotationPanel({
                   setConfirmClear(false);
                 }}
               >
-                确认清空
+                {t("panel.confirmClearBtn")}
               </Button>
               <Button
                 variant="secondary"
@@ -633,7 +642,7 @@ export function AnnotationPanel({
                 className="h-7 flex-1 px-2 text-[11px]"
                 onClick={() => setConfirmClear(false)}
               >
-                取消
+                {t("common.cancel")}
               </Button>
             </div>
           </div>
@@ -644,30 +653,30 @@ export function AnnotationPanel({
               size="sm"
               className="h-7 justify-start px-2 text-[11px]"
               leftIcon={<FileSpreadsheet size={12} strokeWidth={1.5} />}
-              title="导出为 CSV 表格（可用 Excel 打开）"
+              title={t("panel.exportCsvTitle")}
               onClick={onExportCsv}
             >
-              导出 CSV
+              {t("panel.exportCsv")}
             </Button>
             <Button
               variant="outline"
               size="sm"
               className="h-7 justify-start px-2 text-[11px]"
               leftIcon={<FileJson size={12} strokeWidth={1.5} />}
-              title="导出为 GeoJSON"
+              title={t("panel.exportGeoJsonTitle")}
               onClick={onExportGeoJson}
             >
-              导出 GeoJSON
+              {t("panel.exportGeoJson")}
             </Button>
             <Button
               variant="outline"
               size="sm"
               className="h-7 justify-start px-2 text-[11px]"
               leftIcon={<Upload size={12} strokeWidth={1.5} />}
-              title="导入 GeoJSON"
+              title={t("panel.importGeoJsonTitle")}
               onClick={onImportGeoJson}
             >
-              导入 GeoJSON
+              {t("panel.importGeoJson")}
             </Button>
             <Button
               variant="outline"
@@ -675,10 +684,10 @@ export function AnnotationPanel({
               className="h-7 justify-start px-2 text-[11px] text-danger hover:border-red-500/40 hover:bg-red-500/10 hover:text-red-500"
               leftIcon={<Trash2 size={12} strokeWidth={1.5} />}
               disabled={items.length === 0}
-              title="清空全部标注"
+              title={t("panel.clearTitle")}
               onClick={() => setConfirmClear(true)}
             >
-              清空
+              {t("panel.clear")}
             </Button>
           </div>
         )}

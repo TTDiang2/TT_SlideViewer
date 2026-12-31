@@ -868,6 +868,9 @@ pub struct Settings {
     /// show tile-cache hit rate and size in the status bar
     #[serde(default)]
     pub show_cache: bool,
+    /// UI language: "zh" | "en" | "system" (empty = system)
+    #[serde(default)]
+    pub lang: String,
 }
 
 fn default_cache() -> u32 {
@@ -1012,10 +1015,11 @@ mod tests {
         assert_eq!(old.root, "D:/slides");
         assert!(old.show_status, "the status bar stays visible for existing users");
         assert!(!old.show_cache, "diagnostics stay hidden");
+        assert_eq!(old.lang, "", "older settings default to system language");
 
         let empty: Settings = serde_json::from_str("{}").expect("parse");
         assert_eq!((empty.cache_mb, empty.default_zoom.as_str()), (400, "fit"));
-        assert_eq!(serde_json::to_string(&empty).expect("serialise"), r#"{"root":"","cache_mb":400,"default_zoom":"fit","theme":"","quality":"","show_status":true,"show_cache":false}"#);
+        assert_eq!(serde_json::to_string(&empty).expect("serialise"), r#"{"root":"","cache_mb":400,"default_zoom":"fit","theme":"","quality":"","show_status":true,"show_cache":false,"lang":""}"#);
     }
 
     #[test]

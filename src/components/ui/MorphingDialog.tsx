@@ -5,6 +5,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { motionTransitions } from '@/lib/motion-tokens';
+import { useI18n } from '@/lib/i18n';
 
 export interface MorphingDialogProps {
   /** Controlled open state (the app opens dialogs programmatically). */
@@ -49,6 +50,7 @@ export const MorphingDialog: React.FC<MorphingDialogProps> = ({
   className,
   bodyClassName,
 }) => {
+  const { t } = useI18n();
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -104,7 +106,7 @@ export const MorphingDialog: React.FC<MorphingDialogProps> = ({
                 <button
                   onClick={onClose}
                   className="-mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-tertiary transition-colors hover:bg-surface-hover hover:text-foreground focus-ring cursor-pointer"
-                  aria-label="关闭"
+                  aria-label={t('common.close')}
                 >
                   <X className="h-4 w-4" strokeWidth={1.5} />
                 </button>

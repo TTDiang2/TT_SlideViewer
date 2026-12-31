@@ -111,6 +111,8 @@ export interface Settings {
   show_status: boolean;
   /** show tile-cache hit rate and size in the status bar */
   show_cache: boolean;
+  /** system | zh | en */
+  lang?: string;
 }
 
 export const loadSettings = () => invoke<Recovered & { settings: Partial<Settings> }>("load_settings");

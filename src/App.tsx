@@ -30,6 +30,7 @@ import { SaveQueue } from "@/lib/saveQueue";
 import { legacyIdsForSlide } from "@/lib/slideKey";
 import { tileCache } from "@/lib/tileCache";
 import { useTheme } from "@/lib/theme";
+import { useI18n } from "@/lib/i18n";
 import {
   defaultRoot,
   detectCells,
@@ -150,6 +151,9 @@ function polygonForAnnotation(a: Annotation): [number, number][] | null {
 }
 
 export default function App() {
+  const { t, L, langPref, setLangPref } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const [root, setRoot] = useState("");
   const { slides, skipped, loading, loaded, error, reload } = useSlides(root);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -279,7 +283,7 @@ export default function App() {
       },
       {
         debounceMs: 500,
-        onError: (e) => toastError(`设置保存失败：${String(e)}`),
+        onError: (e) => toastError(`${tRef.current("toast.settingsSaveFailed")}${String(e)}`),
       },
     );
   }
@@ -340,7 +344,7 @@ export default function App() {
       slideId: meta.id,
       slideKey: key,
       roiId: a.id,
-      roiLabel: label || (a.type === "rect" ? "矩形 ROI" : "多边形 ROI"),
+      roiLabel: label || (a.type === "rect" ? L("矩形 ROI", "Rectangle ROI") : L("多边形 ROI", "Polygon ROI")),
       polygon,
     });
     setTool("pan");
@@ -355,7 +359,7 @@ export default function App() {
     setAutoCountDrawMode(true);
     setTool("rect");
     selectForSide(focusedSide, null);
-    toastMsg({ title: "拖动框选要自动计数的 ROI 区域", variant: "info", duration: 3000 });
+    toastMsg({ title: t("toast.autoCountRoiPrompt"), variant: "info", duration: 3000 });
   };
 
   const addAnnotationFor = (side: Side, a: Omit<Annotation, "id">): Annotation | undefined => {
@@ -375,7 +379,7 @@ export default function App() {
           slideId: meta.id,
           slideKey: key,
           roiId: made.id,
-          roiLabel: "框选 ROI",
+          roiLabel: L("框选 ROI", "Marquee ROI"),
           polygon,
         });
       }
@@ -395,7 +399,10 @@ export default function App() {
     }));
     annotations.addManyFor(autoCount.slideKey, items);
     toastMsg({
-      title: `已写入 ${items.length} 个计数点（密度 ${Math.round(autoCountResult.density_per_mm2)} /mm²），可手动增删或 Ctrl+Z 撤销`,
+      title: t("toast.autoCountApplied", {
+        n: items.length,
+        density: Math.round(autoCountResult.density_per_mm2),
+      }),
       variant: "success",
       duration: 6000,
     });
@@ -521,11 +528,14 @@ export default function App() {
         if (typeof s.show_status === "boolean") setShowStatus(s.show_status);
         if (typeof s.show_cache === "boolean") setShowCache(s.show_cache);
         if (s.theme === "light" || s.theme === "dark" || s.theme === "system") setTheme(s.theme);
-        if (r.recovered_from) toastError(`设置文件损坏，已另存为：${r.recovered_from}。本次使用默认设置。`);
+        if (s.lang === "system" || s.lang === "zh" || s.lang === "en") setLangPref(s.lang);
+        if (r.recovered_from) {
+          toastError(tRef.current("toast.settingsCorrupt", { path: r.recovered_from }));
+        }
       })
-      .catch((e) => toastError(`设置读取失败：${String(e)}`))
+      .catch((e) => toastError(`${tRef.current("toast.settingsReadFailed")}${String(e)}`))
       .finally(() => setBooted(true));
-  }, [setTheme, toastError]);
+  }, [setTheme, setLangPref, toastError]);
 
   useEffect(() => {
     if (!booted) return;
@@ -537,8 +547,9 @@ export default function App() {
       quality,
       show_status: showStatus,
       show_cache: showCache,
+      lang: langPref,
     });
-  }, [booted, root, cacheMb, defaultZoom, choice, quality, showStatus, showCache, settingsQueue]);
+  }, [booted, root, cacheMb, defaultZoom, choice, quality, showStatus, showCache, langPref, settingsQueue]);
 
   useEffect(() => {
     tileCache.clear();
@@ -609,7 +620,7 @@ export default function App() {
       const now = performance.now();
       if (now - tileErrorAt.current < 10000) return;
       tileErrorAt.current = now;
-      toastError(`切片数据读取失败：${message}。请确认数据目录仍然可用，然后点「重新扫描」。`);
+      toastError(tRef.current("toast.tileReadFailed", { msg: message }));
     },
     [toastError],
   );
@@ -741,7 +752,7 @@ export default function App() {
       try {
         const rect = options.scope === "marquee" ? marqueeL0 : null;
         if (options.scope === "marquee" && !rect) {
-          toastError("没有可用的框选区域，请重新框选");
+          toastError(tRef.current("toast.noMarquee"));
           return;
         }
         const blob = await v.exportImage({
@@ -752,15 +763,15 @@ export default function App() {
           includeScaleBar: options.includeScaleBar,
         });
         if (!blob) {
-          toastError("导出失败：没能生成图像（区域可能超过 2500 万像素，请缩小框选范围或选择更低倍率）");
+          toastError(tRef.current("toast.exportNoImage"));
           return;
         }
         if (options.action === "clipboard") {
           try {
             await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-            toastMsg({ title: "已复制到剪贴板", variant: "success" });
+            toastMsg({ title: tRef.current("toast.copiedClipboard"), variant: "success" });
           } catch (e) {
-            toastError(`复制到剪贴板失败：${String(e)}`);
+            toastError(`${tRef.current("toast.copyFailed")}${String(e)}`);
           }
           return;
         }
@@ -776,7 +787,10 @@ export default function App() {
         const path = await save({
           defaultPath: `${base}.${ext}`,
           filters: [
-            { name: options.format === "jpeg" ? "JPEG 图像" : "PNG 图像", extensions: [ext] },
+            {
+              name: options.format === "jpeg" ? tRef.current("export.fileJpeg") : tRef.current("export.filePng"),
+              extensions: [ext],
+            },
           ],
         });
         if (!path) return;
@@ -789,10 +803,10 @@ export default function App() {
           fr.readAsDataURL(blob);
         });
         const saved = await saveExport(path, dataUrl.slice(dataUrl.indexOf(",") + 1));
-        toastMsg({ title: "图像已导出", desc: saved, variant: "success" });
+        toastMsg({ title: tRef.current("toast.exported"), desc: saved, variant: "success" });
         setExportOpen(false);
       } catch (e) {
-        toastError(`导出失败：${String(e)}`);
+        toastError(`${tRef.current("toast.exportFailed")}${String(e)}`);
       } finally {
         setBusy(false);
       }
@@ -823,7 +837,7 @@ export default function App() {
         pushRecent(path);
         return meta;
       } catch (e) {
-        toastError(`无法打开切片文件：${String(e)}`);
+        toastError(`${tRef.current("toast.openSlideFailed")}${String(e)}`);
         return null;
       }
     },
@@ -834,12 +848,12 @@ export default function App() {
     try {
       const path = await open({
         multiple: false,
-        title: "打开切片文件",
-        filters: [{ name: "数字病理切片", extensions: SLIDE_EXTENSIONS }],
+        title: tRef.current("toast.openFileTitle"),
+        filters: [{ name: tRef.current("toast.filterSlide"), extensions: SLIDE_EXTENSIONS }],
       });
       if (typeof path === "string" && path) void openSlidePath(path);
     } catch (e) {
-      toastError(`无法打开文件对话框：${String(e)}`);
+      toastError(`${tRef.current("toast.openDialogFailed")}${String(e)}`);
     }
   }, [openSlidePath, toastError]);
 
@@ -948,7 +962,11 @@ export default function App() {
     annotations.clearFor(key);
     setConfirmClear(false);
     selectForSide(side, null);
-    toastMsg({ title: `已清除 ${n} 条标注`, desc: "本次会话内可按 Ctrl+Z 撤销", variant: "info" });
+    toastMsg({
+      title: t("toast.cleared", { n }),
+      desc: t("toast.clearedDesc"),
+      variant: "info",
+    });
   };
 
   /* ------------------------------------------------------------ hotkeys */
@@ -1055,7 +1073,7 @@ export default function App() {
       case "m":
       case "M":
         if (!((metaOf(focusedSide)?.mpp ?? 0) > 0)) {
-          toastMsg({ title: "这张切片没有比例标定，无法测量距离", variant: "info" });
+          toastMsg({ title: tRef.current("toast.noMeasureScale"), variant: "info" });
           break;
         }
         setTool((cur) => (cur === "measure" ? "pan" : "measure"));
@@ -1180,7 +1198,7 @@ export default function App() {
   /* --------------------------------------------------------------- data */
 
   const pickRoot = async () => {
-    const dir = await open({ directory: true, multiple: false, title: "选择切片数据目录" });
+    const dir = await open({ directory: true, multiple: false, title: tRef.current("toast.pickDataDirTitle") });
     if (typeof dir === "string") {
       setRoot(dir);
       setActiveId(null);
@@ -1253,16 +1271,16 @@ export default function App() {
     try {
       const path = await save({
         defaultPath: `${meta.name || "slide"}_measurements.csv`,
-        filters: [{ name: "CSV 表格", extensions: ["csv"] }],
+        filters: [{ name: tRef.current("toast.csvFilter"), extensions: ["csv"] }],
       });
       if (!path) return;
       const saved = await saveTextExport(
         path,
         annotationsToCsv(annotations.getList(side === "L" ? activeKey : rightKey), meta.name || "slide", meta.mpp ?? 0),
       );
-      toastMsg({ title: "CSV 已导出", desc: saved, variant: "success" });
+      toastMsg({ title: tRef.current("toast.csvExported"), desc: saved, variant: "success" });
     } catch (e) {
-      toastError(`CSV 导出失败：${String(e)}`);
+      toastError(`${tRef.current("toast.csvFailed")}${String(e)}`);
     }
   }, [activeKey, annotations, focusedSide, rightKey, toastError, toastMsg]);
 
@@ -1282,9 +1300,9 @@ export default function App() {
         mpp: meta.mpp ?? 0,
       });
       const saved = await saveTextExport(path, json);
-      toastMsg({ title: "GeoJSON 已导出", desc: saved, variant: "success" });
+      toastMsg({ title: tRef.current("toast.geojsonExported"), desc: saved, variant: "success" });
     } catch (e) {
-      toastError(`GeoJSON 导出失败：${String(e)}`);
+      toastError(`${tRef.current("toast.geojsonFailed")}${String(e)}`);
     }
   }, [activeKey, annotations, focusedSide, rightKey, toastError, toastMsg]);
 
@@ -1292,7 +1310,7 @@ export default function App() {
     async (file: File) => {
       const key = focusedSide === "L" ? activeKey : rightKey;
       if (!key) {
-        toastError("请先打开一张切片再导入标注");
+        toastError(tRef.current("toast.importNeedSlide"));
         return;
       }
       try {
@@ -1301,18 +1319,25 @@ export default function App() {
         if (imported.length) annotations.addManyFor(key, imported);
         if (imported.length > 0) {
           toastMsg({
-            title: `已导入 ${imported.length} 条标注`,
+            title: tRef.current("toast.imported", { n: imported.length }),
             desc: warnings.length
-              ? `有 ${warnings.length} 条警告：${warnings.slice(0, 2).join("；")}`
+              ? tRef.current("toast.importWarnings", {
+                  n: warnings.length,
+                  warnings: warnings.slice(0, 2).join("; "),
+                })
               : undefined,
             variant: warnings.length ? "default" : "success",
             duration: warnings.length ? 8000 : 4200,
           });
         } else {
-          toastError(warnings[0] ? `导入失败：${warnings[0]}` : "文件中没有可导入的标注");
+          toastError(
+            warnings[0]
+              ? `${tRef.current("toast.importFailed")}${warnings[0]}`
+              : tRef.current("toast.importEmpty"),
+          );
         }
       } catch (e) {
-        toastError(`导入失败：${String(e)}`);
+        toastError(`${tRef.current("toast.importFailed")}${String(e)}`);
       }
     },
     [activeKey, annotations, focusedSide, rightKey, toastError, toastMsg],
@@ -1336,14 +1361,14 @@ export default function App() {
     // Never render stale info while the newly selected slide is still loading (F1).
     const meta = side === "L" ? (info && info.id === activeId ? info : null) : rightInfo;
     if (!meta) {
-      if (side === "R") return <Opening label="正在打开切片…" />;
+      if (side === "R") return <Opening label={t("app.openingSlide")} />;
       if (infoError) {
         return (
           <MessageCard
-            title="无法打开这张切片"
+            title={t("app.openFailed")}
             message={infoError}
             action={{
-              label: "更换数据目录",
+              label: t("app.changeDataDir"),
               onClick: () => void pickRoot(),
             }}
           />
@@ -1351,7 +1376,11 @@ export default function App() {
       }
       // nothing to open at all: the welcome card takes over
       if (booted && loaded && allSlides.length === 0) return null;
-      return <Opening label={!booted || loading ? "正在读取切片库…" : "正在打开切片…"} />;
+      return (
+        <Opening
+          label={!booted || loading ? t("app.openingLibrary") : t("app.openingSlide")}
+        />
+      );
     }
     const common = {
       mpp: meta.mpp,
@@ -1477,7 +1506,7 @@ export default function App() {
                               (focusedSide === "L" ? "bg-primary" : "bg-tertiary/50")
                             }
                           />
-                          <span className="truncate text-foreground">{info?.name ?? "左侧"}</span>
+                          <span className="truncate text-foreground">{info?.name ?? t("app.left")}</span>
                         </div>
                       </div>
                     }
@@ -1500,7 +1529,7 @@ export default function App() {
                             />
                           </div>
                           <span
-                            title={focusedSide === "R" ? "当前聚焦" : undefined}
+                            title={focusedSide === "R" ? t("app.focused") : undefined}
                             className={
                               "h-2 w-2 rounded-full border border-border " +
                               (focusedSide === "R" ? "bg-primary" : "bg-transparent")
@@ -1515,7 +1544,7 @@ export default function App() {
                       type="button"
                       onClick={toggleDualLock}
                       aria-pressed={dualLocked}
-                      title={dualLocked ? "两侧按切片空间配准联动" : "两侧独立自由对齐"}
+                      title={dualLocked ? t("app.lockedTitle") : t("app.freeAlignTitle")}
                       className={
                         "flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 transition-colors focus-ring " +
                         (dualLocked
@@ -1528,16 +1557,16 @@ export default function App() {
                       ) : (
                         <Unlock size={12} strokeWidth={1.8} />
                       )}
-                      {dualLocked ? "配准已锁定" : "自由对齐"}
+                      {dualLocked ? t("app.locked") : t("app.freeAlign")}
                     </button>
                     <button
                       type="button"
                       onClick={resetDualAlignment}
-                      title="两侧组织居中并按共同缩放对齐"
+                      title={t("app.resetAlignTitle")}
                       className="flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-muted-foreground transition-colors hover:bg-surface-raised hover:text-foreground focus-ring"
                     >
                       <RefreshCw size={12} strokeWidth={1.8} />
-                      重置对齐
+                      {t("app.resetAlign")}
                     </button>
                   </div>
                 </>
@@ -1633,7 +1662,7 @@ export default function App() {
                         leftIcon={<Trash2 size={12} strokeWidth={1.5} />}
                         onClick={() => setConfirmClear(true)}
                       >
-                        清除标注 ({focusedList.length})
+                        {t("app.clearAnnotations", { n: focusedList.length })}
                       </Button>
                     )}
                     <AdjustmentsPopover
@@ -1734,10 +1763,8 @@ export default function App() {
         <div className="pointer-events-none fixed inset-0 z-[100] flex items-center justify-center bg-black/45 p-6 backdrop-blur-[2px]">
           <div className="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-white/50 bg-black/55 px-8 py-7 text-center text-white shadow-xl">
             <FilePlus size={26} strokeWidth={1.5} />
-            <div className="text-sm font-medium">松开以打开切片文件或目录</div>
-            <div className="text-[11px] text-white/70">
-              支持的切片文件会直接打开；拖入文件夹则切换为数据目录
-            </div>
+            <div className="text-sm font-medium">{t("app.dropTitle")}</div>
+            <div className="text-[11px] text-white/70">{t("app.dropHint")}</div>
           </div>
         </div>
       )}
@@ -1770,22 +1797,22 @@ export default function App() {
       <MorphingDialog
         open={confirmClear}
         onClose={() => setConfirmClear(false)}
-        title="清除本切片的全部标注？"
-        subtitle={`${focusedList.length} 条标注将被删除`}
+        title={t("app.confirmClearTitle")}
+        subtitle={t("app.confirmClearSubtitle", { n: focusedList.length })}
         widthClass="max-w-[380px]"
         footer={
           <>
             <Button variant="ghost" size="sm" onClick={() => setConfirmClear(false)}>
-              取消
+              {t("common.cancel")}
             </Button>
             <Button variant="destructive" size="sm" onClick={confirmClearAnnotations}>
-              清除
+              {t("app.clear")}
             </Button>
           </>
         }
       >
         <p className="text-xs leading-relaxed text-muted-foreground">
-          清除后，本次会话内可以按 Ctrl+Z 撤销；关闭程序后无法恢复。
+          {t("app.confirmClearBody")}
         </p>
       </MorphingDialog>
 
@@ -1795,15 +1822,15 @@ export default function App() {
         title={
           textDlg?.id
             ? textDlgTarget?.type === "text"
-              ? "编辑文字标注"
+              ? t("app.textEditTitle")
               : textDlgTarget?.type === "count"
-                ? "编辑计数标签"
-                : "编辑标注标签 / 备注"
+                ? t("app.textCountTitle")
+                : t("app.textShapeTitle")
             : textDlg?.side === "R"
-              ? "添加文字标注（右侧）"
-              : "添加文字标注"
+              ? t("app.textAddRight")
+              : t("app.textAdd")
         }
-        subtitle="文字标注生成后可拖动位置、调整字号与颜色"
+        subtitle={t("app.textSubtitle")}
         widthClass="max-w-[360px]"
       >
         <Input
@@ -1814,14 +1841,14 @@ export default function App() {
             if (e.key === "Enter") submitText();
             if (e.key === "Escape") setTextDlg(null);
           }}
-          placeholder={textDlg?.id ? "标签 / 备注…" : "备注内容…"}
+          placeholder={textDlg?.id ? t("app.textPlaceholderEdit") : t("app.textPlaceholderAdd")}
         />
         <div className="mt-3 flex justify-end gap-2">
           <Button variant="ghost" size="sm" onClick={() => setTextDlg(null)}>
-            取消
+            {t("common.cancel")}
           </Button>
           <Button variant="primary" size="sm" onClick={submitText}>
-            {textDlg?.id ? "保存" : "添加"}
+            {textDlg?.id ? t("common.save") : t("common.add")}
           </Button>
         </div>
       </MorphingDialog>
@@ -1917,21 +1944,22 @@ function Welcome({
   recent: string[];
   onOpenRecent: (path: string) => void;
 }) {
+  const { t } = useI18n();
   return (
     <div className="flex h-full items-center justify-center p-10">
       <div className="w-[460px] rounded-xl border border-border bg-surface-raised p-7">
         <div className="mb-1.5 text-xl font-medium">TT SlideViewer</div>
         <div className="text-xs leading-relaxed text-muted-foreground">
-          选择一个包含切片文件的数据目录，支持 .mrxs、.svs、.ndpi、.tif 等 OpenSlide 格式。目录只读，瓦片按需读取。
+          {t("app.welcomeDesc")}
         </div>
         {!hasRoot && !error && (
           <div className="mt-4 text-xs leading-relaxed text-tertiary">
-            目录及其子文件夹中的切片文件会被自动识别；也可以直接打开单个切片文件，或把文件 / 目录拖进窗口。
+            {t("app.welcomeNoRoot")}
           </div>
         )}
         {hasRoot && !error && (
           <div className="mt-4 text-xs leading-relaxed text-tertiary">
-            该目录下没有找到可识别的切片文件，可以尝试直接打开单个切片文件。
+            {t("app.welcomeEmpty")}
           </div>
         )}
         {error && <div className="mt-4 break-all text-xs leading-relaxed text-danger">{error}</div>}
@@ -1943,7 +1971,7 @@ function Welcome({
             leftIcon={<FolderSearch size={17} strokeWidth={1.5} />}
             onClick={onPickRoot}
           >
-            {hasRoot ? "更换数据目录" : "选择数据目录"}
+            {hasRoot ? t("app.changeDataDir") : t("app.pickDataDir")}
           </Button>
           <Button
             variant="secondary"
@@ -1952,11 +1980,11 @@ function Welcome({
             leftIcon={<FilePlus size={15} strokeWidth={1.5} />}
             onClick={onOpenFile}
           >
-            打开切片文件
+            {t("app.openSlideFile")}
           </Button>
           {hasRoot && (
             <Button variant="secondary" size="md" className="w-full justify-center text-[13px]" onClick={onRetry}>
-              重新扫描
+              {t("app.rescan")}
             </Button>
           )}
         </div>
@@ -1964,7 +1992,7 @@ function Welcome({
           <div className="mt-5 border-t border-border pt-3">
             <div className="mb-1.5 flex items-center gap-1.5 text-[10px] uppercase tracking-[0.08em] text-tertiary">
               <Clock size={11} strokeWidth={1.5} />
-              最近打开
+              {t("list.recent")}
             </div>
             <div className="flex flex-wrap gap-1.5">
               {recent.map((p) => (
@@ -1995,6 +2023,7 @@ function MarqueeOverlay({
   onRect: (r: { x: number; y: number; w: number; h: number } | null) => void;
   rect: { x: number; y: number; w: number; h: number } | null;
 }) {
+  const { t } = useI18n();
   const start = useRef<{ x: number; y: number } | null>(null);
   return (
     <div
@@ -2029,7 +2058,7 @@ function MarqueeOverlay({
         />
       )}
       <div className="absolute left-1/2 top-3 -translate-x-1/2 rounded-md border border-border bg-[color-mix(in_srgb,var(--bg-panel)_88%,transparent)] px-2 py-1 text-[11px] text-muted-foreground backdrop-blur-[12px]">
-        拖动框选导出区域 · Esc 取消
+        {t("app.marqueeHint")}
       </div>
     </div>
   );

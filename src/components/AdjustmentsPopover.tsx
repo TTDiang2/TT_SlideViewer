@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { ADJUSTMENT_PRESETS } from "@/lib/imageAdjust";
 import type { ImageAdjustments } from "@/lib/types";
+import { useI18n, type DictKey } from "@/lib/i18n";
 
 interface Props {
   adjustments: ImageAdjustments;
@@ -64,6 +65,13 @@ function sameAdjustments(a: ImageAdjustments, b: ImageAdjustments) {
   );
 }
 
+const PRESET_KEYS: Record<string, DictKey> = {
+  default: "adjust.preset.default",
+  he: "adjust.preset.he",
+  contrast: "adjust.preset.contrast",
+  gray: "adjust.preset.gray",
+};
+
 const smallBtn =
   "flex h-7 cursor-pointer items-center justify-center gap-1 rounded-md border px-2 text-[11px] transition-colors focus-ring";
 
@@ -84,6 +92,7 @@ export function AdjustmentsPopover({
   onResetAll,
   className,
 }: Props) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const adj = adjustments;
@@ -113,8 +122,8 @@ export function AdjustmentsPopover({
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        aria-label="图像显示与视图旋转"
-        title="图像显示调整 / 旋转与翻转"
+        aria-label={t("adjust.aria")}
+        title={t("adjust.buttonTitle")}
         className={
           "flex h-10 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-xs transition-colors focus-ring " +
           (open
@@ -123,9 +132,9 @@ export function AdjustmentsPopover({
         }
       >
         <SlidersHorizontal size={15} strokeWidth={1.6} />
-        <span>调整</span>
+        <span>{t("adjust.button")}</span>
         {(degree !== 0 || flipX || flipY) && (
-          <span className="ml-0.5 h-1.5 w-1.5 rounded-full bg-primary" title="已应用视图变换" />
+          <span className="ml-0.5 h-1.5 w-1.5 rounded-full bg-primary" title={t("adjust.applied")} />
         )}
       </button>
 
@@ -133,21 +142,24 @@ export function AdjustmentsPopover({
         <div
           className="absolute right-0 top-[calc(100%+8px)] z-50 w-[304px] max-w-[calc(100vw-24px)] rounded-xl border border-border bg-[color-mix(in_srgb,var(--bg-panel)_94%,transparent)] p-3 text-foreground shadow-xl backdrop-blur-[16px]"
           role="dialog"
-          aria-label="图像显示调整"
+          aria-label={t("adjust.dialogAria")}
         >
           <div className="mb-2.5 flex items-center justify-between">
-            <span className="text-[11px] font-medium uppercase tracking-[0.1em] text-tertiary">预设</span>
+            <span className="text-[11px] font-medium uppercase tracking-[0.1em] text-tertiary">
+              {t("adjust.preset")}
+            </span>
             <button
               type="button"
               onClick={onResetAll}
               className="cursor-pointer text-[11px] text-tertiary transition-colors hover:text-foreground"
             >
-              全部重置
+              {t("adjust.resetAll")}
             </button>
           </div>
           <div className="mb-3 grid grid-cols-4 gap-1.5">
             {ADJUSTMENT_PRESETS.map((p) => {
               const active = sameAdjustments(adj, p.adjustments);
+              const key = PRESET_KEYS[p.id];
               return (
                 <button
                   key={p.id}
@@ -161,7 +173,7 @@ export function AdjustmentsPopover({
                       : " border-border bg-background text-muted-foreground hover:border-border-hover hover:text-foreground")
                   }
                 >
-                  {p.name}
+                  {key ? t(key) : p.name}
                 </button>
               );
             })}
@@ -169,7 +181,7 @@ export function AdjustmentsPopover({
 
           <div className="space-y-2.5 border-t border-border pt-3">
             <SliderRow
-              label="亮度"
+              label={t("adjust.brightness")}
               value={adj.brightness}
               min={50}
               max={150}
@@ -178,7 +190,7 @@ export function AdjustmentsPopover({
               onChange={(v) => set({ brightness: v })}
             />
             <SliderRow
-              label="对比度"
+              label={t("adjust.contrast")}
               value={adj.contrast}
               min={50}
               max={150}
@@ -187,7 +199,7 @@ export function AdjustmentsPopover({
               onChange={(v) => set({ contrast: v })}
             />
             <SliderRow
-              label="Gamma"
+              label={t("adjust.gamma")}
               value={adj.gamma}
               min={0.4}
               max={2.4}
@@ -196,7 +208,7 @@ export function AdjustmentsPopover({
               onChange={(v) => set({ gamma: v })}
             />
             <SliderRow
-              label="饱和度"
+              label={t("adjust.saturation")}
               value={adj.saturation}
               min={0}
               max={200}
@@ -209,11 +221,11 @@ export function AdjustmentsPopover({
           <div className="mt-3 border-t border-border pt-3">
             <div className="mb-2 flex items-center justify-between">
               <span className="text-[11px] font-medium uppercase tracking-[0.1em] text-tertiary">
-                旋转与翻转
+                {t("adjust.transform")}
               </span>
               <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-                {degree}°{flipX ? " · 水平翻转" : ""}
-                {flipY ? " · 垂直翻转" : ""}
+                {degree}°{flipX ? ` · ${t("adjust.hFlip")}` : ""}
+                {flipY ? ` · ${t("adjust.vFlip")}` : ""}
               </span>
             </div>
             <div className="mb-2 grid grid-cols-4 gap-1.5">
@@ -238,25 +250,25 @@ export function AdjustmentsPopover({
               <button
                 type="button"
                 onClick={() => onRotateBy(-90)}
-                title="逆时针旋转 90°（[）"
+                title={t("adjust.rotCcwTitle")}
                 className={smallBtn + " border-border bg-background text-muted-foreground hover:border-border-hover hover:text-foreground"}
               >
                 <RotateCcw size={13} strokeWidth={1.7} />
-                旋转 −90°
+                {t("adjust.rotCcw")}
               </button>
               <button
                 type="button"
                 onClick={() => onRotateBy(90)}
-                title="顺时针旋转 90°（]）"
+                title={t("adjust.rotCwTitle")}
                 className={smallBtn + " border-border bg-background text-muted-foreground hover:border-border-hover hover:text-foreground"}
               >
                 <RotateCw size={13} strokeWidth={1.7} />
-                旋转 +90°
+                {t("adjust.rotCw")}
               </button>
             </div>
             <label className="mb-2.5 block">
               <span className="mb-1 flex items-center justify-between text-[11px] text-muted-foreground">
-                <span>自由角度</span>
+                <span>{t("adjust.freeAngle")}</span>
                 <span className="font-mono text-[11px] tabular-nums text-foreground">{degree}°</span>
               </span>
               <input
@@ -283,7 +295,7 @@ export function AdjustmentsPopover({
                 }
               >
                 <FlipHorizontal size={13} strokeWidth={1.7} />
-                水平翻转
+                {t("adjust.hFlip")}
               </button>
               <button
                 type="button"
@@ -297,7 +309,7 @@ export function AdjustmentsPopover({
                 }
               >
                 <FlipVertical size={13} strokeWidth={1.7} />
-                垂直翻转
+                {t("adjust.vFlip")}
               </button>
             </div>
             <button
@@ -309,7 +321,7 @@ export function AdjustmentsPopover({
               }
             >
               <RotateCcw size={13} strokeWidth={1.7} />
-              重置视图变换
+              {t("adjust.resetTransform")}
             </button>
           </div>
         </div>

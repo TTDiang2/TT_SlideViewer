@@ -33,6 +33,7 @@ import {
 } from "@/lib/coords";
 import { DEFAULT_ADJUSTMENTS, type Annotation, type ImageAdjustments, type Pt, type Tool } from "@/lib/types";
 import { applyAdjustmentsToImageData, isNeutralAdjustments } from "@/lib/imageAdjust";
+import { useI18n } from "@/lib/i18n";
 import {
   annotationHandlePoints,
   countIndices,
@@ -470,6 +471,7 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
     previewCells,
     onAutoCountAnnotation,
   } = props;
+  const { t } = useI18n();
 
   /** index of the deepest pyramid level this slide has */
   const topLevel = levels.length ? Math.max(...levels.map((l) => l.level)) : 0;
@@ -2088,11 +2090,11 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
                 type="button"
                 className={tbBtn + (markArm ? " text-primary" : "")}
                 style={markArm ? { color: sel.color } : undefined}
-                title={markArm ? "点击线段放置标记（Esc 取消）" : "在线段上添加标记"}
+                title={markArm ? t("viewer.markArmTitle") : t("viewer.markTitle")}
                 onClick={() => setMarkArm((v) => !v)}
               >
                 <Plus size={12} strokeWidth={2} />
-                标记
+                {t("viewer.mark")}
               </button>
               <div className="mx-0.5 h-4 w-px bg-[var(--viewer-label-border)]" />
             </>
@@ -2102,7 +2104,7 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
               <button
                 type="button"
                 className={tbBtn}
-                title="缩小字号"
+                title={t("viewer.smaller")}
                 onClick={() =>
                   onUpdateAnnotation(sel.id, {
                     size: Math.max(9, Math.round((sel.size ?? 15) - 2)),
@@ -2114,7 +2116,7 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
               <button
                 type="button"
                 className={tbBtn + " text-[13px]"}
-                title="放大字号"
+                title={t("viewer.larger")}
                 onClick={() =>
                   onUpdateAnnotation(sel.id, {
                     size: Math.min(72, Math.round((sel.size ?? 15) + 2)),
@@ -2131,11 +2133,11 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
               <button
                 type="button"
                 className={tbBtn}
-                title="对框内区域自动计数（H&E / IHC）"
+                title={t("viewer.autoCountTitle")}
                 onClick={() => onAutoCountAnnotation(sel.id)}
               >
                 <ScanSearch size={12} strokeWidth={1.8} />
-                自动计数
+                {t("viewer.autoCount")}
               </button>
               <div className="mx-0.5 h-4 w-px bg-[var(--viewer-label-border)]" />
             </>
@@ -2143,18 +2145,18 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
           <button
             type="button"
             className={tbBtn}
-            title={sel.type === "count" ? "编辑标签" : "编辑标签 / 备注"}
+            title={sel.type === "count" ? t("viewer.editLabel") : t("viewer.editLabelNote")}
             onClick={() => onEditText(sel.id)}
           >
             <Type size={12} strokeWidth={1.8} />
-            {sel.type === "count" ? "标签" : "备注"}
+            {sel.type === "count" ? t("viewer.label") : t("viewer.note")}
           </button>
           <div className="mx-0.5 h-4 w-px bg-[var(--viewer-label-border)]" />
           {TEXT_COLORS.map((c) => (
             <button
               key={c}
               type="button"
-              title="标注颜色"
+              title={t("viewer.color")}
               onClick={() => onUpdateAnnotation(sel.id, { color: c })}
               className="h-4 w-4 rounded-full border border-black/25"
               style={{
@@ -2167,14 +2169,14 @@ export const ViewerCanvas = forwardRef<ViewerHandle, Props>(function ViewerCanva
           <button
             type="button"
             className={tbBtn + " text-[var(--danger)]"}
-            title="删除 (Delete)"
+            title={t("viewer.deleteTitle")}
             onClick={() => {
               onRemoveAnnotation(sel.id);
               onSelect(null);
             }}
           >
             <Trash2 size={12} strokeWidth={1.8} />
-            删除
+            {t("viewer.delete")}
           </button>
         </div>
       )}

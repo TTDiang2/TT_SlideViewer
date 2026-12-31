@@ -4,6 +4,15 @@
 
 Changes are recorded here per release, in Chinese with an English summary.
 
+## [2.0.1] — 2026-12-31
+
+**EN:** Maintenance-ready release. Adds lightweight Chinese / English UI switching (`Settings.lang` persisted alongside `localStorage` first-paint cache, one-click title-bar toggle, full coverage of core dialogs, panels, toolbars, and error prompts) and updates bilingual READMEs with honest positioning vs. QuPath, unsigned Windows SmartScreen guidance, and Maintenance Mode status.
+
+### 新增与更新
+
+- **轻量中英文 UI 实时切换**：新增零依赖 `src/lib/i18n.ts` 与 7 项单测；支持标题栏一键切换（`中 / EN`）及设置面板选择「跟随系统 / 简体中文 / English」，偏好持久化至 `settings.json`（兼容旧配置文件自动回退默认）。
+- **文档与维护态收口**：同步更新中英文 README，补充与 QuPath 的定位对比、未签名 Windows 安装包 SmartScreen 首次运行指引，并正式声明项目进入维护态（Maintenance Mode）。
+
 ## [2.0.0] — 2026-12-29
 
 **EN:** Major architecture upgrade. Replaces the custom MIRAX parser and correlation-based seam guessing with OpenSlide 4.0.1 (`libopenslide-1.dll`, dynamically loaded via `libloading` under LGPL-2.1), eliminating both horizontal overlap drift and up to 19 px perpendicular camera shear across all photo boundaries while adding native multi-format support (`.mrxs`, `.svs`, `.ndpi`, `.scn`, `.bif`, `.tif`). Fixes every high/medium frontend and backend bug discovered in audit (export coordinates, tile-batch truncation, slide-switch races, `TileCache` bitmap leaks, async tile/export I/O, LRU handle eviction, stable `quickhash-1`/`SLIDE_ID` persistence with automatic migration). Adds full digital-pathology viewer features: single-file & drag-and-drop opening, Label/Macro & metadata viewer, objective magnification presets (`1×–40×`), polygon/ellipse/polyline/angle measurements, manual & automatic ROI cell/nuclei counting (pure-Rust Ruifrok-Johnston H&E & IHC H-DAB deconvolution + live preview), annotation manager with Excel-friendly CSV & GeoJSON import/export, ROI export with overlays/scale bar/clipboard, unified affine view rotation & flip, dual-pane registration lock with right-pane annotations, and GPU image display adjustments.

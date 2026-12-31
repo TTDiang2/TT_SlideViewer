@@ -5,6 +5,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { Search, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { motionTransitions } from '@/lib/motion-tokens';
+import { useI18n } from '@/lib/i18n';
 
 export interface CompactSearchBarProps {
   /** Current search input value. */
@@ -32,11 +33,13 @@ export const CompactSearchBar: React.FC<CompactSearchBarProps> = ({
   value,
   onChange,
   onSubmit,
-  placeholder = '搜索…',
+  placeholder,
   disabled = false,
   autoFocus = false,
   className,
 }) => {
+  const { t } = useI18n();
+  const ph = placeholder ?? t('common.search');
   const [isFocused, setIsFocused] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -87,8 +90,8 @@ export const CompactSearchBar: React.FC<CompactSearchBarProps> = ({
           onKeyDown={handleKeyDown}
           disabled={disabled}
           autoFocus={autoFocus}
-          placeholder={placeholder}
-          aria-label={placeholder}
+          placeholder={ph}
+          aria-label={ph}
           className="w-full bg-transparent text-xs text-foreground placeholder:text-tertiary focus:outline-none focus:ring-0 [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:hidden [&::-webkit-search-results-button]:hidden [&::-webkit-search-results-decoration]:hidden disabled:opacity-40 disabled:cursor-not-allowed"
         />
 
@@ -101,7 +104,7 @@ export const CompactSearchBar: React.FC<CompactSearchBarProps> = ({
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.7 }}
               transition={motionTransitions.springSnappy}
-              aria-label="清空搜索"
+              aria-label={t('common.clearSearch')}
               className="ml-1.5 flex shrink-0 cursor-pointer rounded-full p-0.5 text-tertiary transition-colors hover:bg-surface-hover hover:text-foreground"
             >
               <X className="w-3 h-3" strokeWidth={1.5} />

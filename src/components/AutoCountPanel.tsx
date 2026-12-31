@@ -2,6 +2,7 @@ import { Loader2, RotateCcw, ScanSearch, X } from "lucide-react";
 import type { CellDetectParams, CellDetectResult } from "@/lib/ipc";
 import { formatArea } from "@/lib/geometry";
 import { cn } from "@/lib/utils";
+import { useI18n } from "@/lib/i18n";
 
 export type AutoCountParams = Omit<CellDetectParams, "polygon">;
 
@@ -72,6 +73,7 @@ export function AutoCountPanel({
   onApply,
   onClose,
 }: AutoCountPanelProps) {
+  const { t } = useI18n();
   if (!open) return null;
 
   const set = (patch: Partial<AutoCountParams>) => onChangeParams({ ...params, ...patch });
@@ -95,19 +97,19 @@ export function AutoCountPanel({
     <aside
       className="absolute right-3 top-14 z-30 flex max-h-[calc(100%-76px)] w-[300px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-xl border border-border bg-[color-mix(in_srgb,var(--bg-panel)_94%,transparent)] text-foreground shadow-xl backdrop-blur-[16px]"
       role="dialog"
-      aria-label="框内自动计数"
+      aria-label={t("autocount.title")}
     >
       <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2.5">
         <ScanSearch size={14} strokeWidth={1.7} className="shrink-0 text-primary" />
         <div className="min-w-0 flex-1">
-          <div className="text-xs font-medium text-foreground">框内自动计数</div>
-          <div className="truncate text-[10.5px] text-tertiary">{roiLabel || "当前 ROI"}</div>
+          <div className="text-xs font-medium text-foreground">{t("autocount.title")}</div>
+          <div className="truncate text-[10.5px] text-tertiary">{roiLabel || t("autocount.roi")}</div>
         </div>
         <button
           type="button"
           onClick={onClose}
-          aria-label="关闭自动计数面板"
-          title="关闭 (Esc)"
+          aria-label={t("autocount.closeAria")}
+          title={t("autocount.closeTitle")}
           className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-tertiary transition-colors hover:bg-surface-hover hover:text-foreground focus-ring"
         >
           <X size={13} strokeWidth={1.7} />
@@ -128,7 +130,7 @@ export function AutoCountPanel({
                 : "border-transparent text-muted-foreground hover:text-foreground",
             )}
           >
-            H&E 细胞核
+            {t("autocount.he")}
           </button>
           <button
             type="button"
@@ -141,7 +143,7 @@ export function AutoCountPanel({
                 : "border-transparent text-muted-foreground hover:text-foreground",
             )}
           >
-            IHC 免疫组化 (H-DAB)
+            {t("autocount.ihc")}
           </button>
         </div>
 
@@ -150,7 +152,7 @@ export function AutoCountPanel({
           <div className="flex items-end justify-between gap-2">
             <div className="min-w-0">
               <div className="text-[10px] font-medium uppercase tracking-[0.08em] text-tertiary">
-                检出数
+                {t("autocount.detected")}
               </div>
               <div className="font-mono text-2xl font-semibold leading-tight tabular-nums text-foreground">
                 {result ? result.total.toLocaleString() : "—"}
@@ -161,7 +163,7 @@ export function AutoCountPanel({
                 size={15}
                 strokeWidth={2}
                 className="mb-1 animate-spin text-tertiary"
-                aria-label="正在分析"
+                aria-label={t("autocount.analyzing")}
               />
             )}
           </div>
@@ -170,26 +172,27 @@ export function AutoCountPanel({
             <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
               {result.area_um2 > 0 && (
                 <span>
-                  区域面积{" "}
+                  {t("autocount.area")}{" "}
                   <span className="font-mono tabular-nums text-foreground">
                     {formatArea(result.area_um2)}
                   </span>
                 </span>
               )}
               <span>
-                细胞密度{" "}
+                {t("autocount.density")}{" "}
                 <span className="font-mono tabular-nums text-foreground">
                   {Math.round(result.density_per_mm2).toLocaleString()} /mm²
                 </span>
               </span>
               <span className="text-tertiary">
-                耗时 <span className="font-mono tabular-nums">{result.elapsed_ms} ms</span>
+                {t("autocount.elapsed")}{" "}
+                <span className="font-mono tabular-nums">{result.elapsed_ms} ms</span>
               </span>
             </div>
           )}
 
           {loading && !result && (
-            <div className="mt-1.5 text-[11px] text-tertiary">正在分析 ROI…</div>
+            <div className="mt-1.5 text-[11px] text-tertiary">{t("autocount.analyzingRoi")}</div>
           )}
 
           {error && (
@@ -207,16 +210,16 @@ export function AutoCountPanel({
               <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px]">
                 <span className="flex items-center gap-1 text-muted-foreground">
                   <span className="h-2 w-2 rounded-full" style={{ background: "#ef4444" }} />
-                  阳性{" "}
+                  {t("autocount.positive")}{" "}
                   <span className="font-mono tabular-nums text-foreground">{result.positive}</span>
                 </span>
                 <span className="flex items-center gap-1 text-muted-foreground">
                   <span className="h-2 w-2 rounded-full" style={{ background: "#3b82f6" }} />
-                  阴性{" "}
+                  {t("autocount.negative")}{" "}
                   <span className="font-mono tabular-nums text-foreground">{result.negative}</span>
                 </span>
                 <span className="text-tertiary">
-                  阳性率{" "}
+                  {t("autocount.positiveRate")}{" "}
                   <span className="font-mono tabular-nums text-foreground">
                     {result.positive_rate.toFixed(1)}%
                   </span>
@@ -229,7 +232,7 @@ export function AutoCountPanel({
         {/* Parameters */}
         <div className="space-y-2.5 border-t border-border pt-2.5">
           <SliderRow
-            label="灵敏度"
+            label={t("autocount.sensitivity")}
             value={params.sensitivity}
             min={0}
             max={1}
@@ -238,7 +241,7 @@ export function AutoCountPanel({
             onChange={(v) => set({ sensitivity: v })}
           />
           <SliderRow
-            label="最小核直径"
+            label={t("autocount.minDiameter")}
             value={params.min_diameter_um}
             min={1.5}
             max={15}
@@ -247,7 +250,7 @@ export function AutoCountPanel({
             onChange={setMinDiameter}
           />
           <SliderRow
-            label="最大核直径"
+            label={t("autocount.maxDiameter")}
             value={params.max_diameter_um}
             min={6}
             max={40}
@@ -256,7 +259,7 @@ export function AutoCountPanel({
             onChange={setMaxDiameter}
           />
           <SliderRow
-            label="粘连拆分"
+            label={t("autocount.split")}
             value={params.split_strength}
             min={0}
             max={1}
@@ -266,7 +269,7 @@ export function AutoCountPanel({
           />
           {isIhc && (
             <SliderRow
-              label="DAB 阳性阈值"
+              label={t("autocount.dabThreshold")}
               value={params.dab_threshold ?? 0.35}
               min={0}
               max={1}
@@ -277,23 +280,21 @@ export function AutoCountPanel({
           )}
         </div>
 
-        <p className="text-[10px] leading-relaxed text-tertiary">
-          提示：算法检出后可手动点选删改或用计数工具(C)补点
-        </p>
+        <p className="text-[10px] leading-relaxed text-tertiary">{t("autocount.hint")}</p>
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5 border-t border-border p-2.5">
         <button
           type="button"
           onClick={onResetParams}
-          title="恢复默认参数"
+          title={t("autocount.resetTitle")}
           className={FOOT_BTN}
         >
           <RotateCcw size={11} strokeWidth={1.7} />
-          重置
+          {t("autocount.reset")}
         </button>
         <button type="button" onClick={onClose} className={FOOT_BTN}>
-          取消
+          {t("common.cancel")}
         </button>
         <button
           type="button"
@@ -301,7 +302,7 @@ export function AutoCountPanel({
           disabled={loading || !result || total === 0}
           className={FOOT_PRIMARY}
         >
-          采纳 ({total})
+          {t("autocount.apply", { total })}
         </button>
       </div>
     </aside>
